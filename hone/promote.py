@@ -301,7 +301,7 @@ def approve(con, ref):
     if p['form'] == 'note' and note_tokens(con) + retrieve.tokens(payload['text']) > NOTE_TOKENS:
         raise ValueError('standing notes are full (about %d tokens); retire one first' % NOTE_TOKENS)
     path = install_skill(p['id'], payload) if p['form'] == 'skill' else None
-    con.execute('BEGIN')
+    con.execute('BEGIN IMMEDIATE')
     con.execute("UPDATE promotions SET status = 'installed', decided = ?, installed_path = ? WHERE id = ?",
                 (now(), path, p['id']))
     con.execute("UPDATE lessons SET status = 'promoted', updated_at = ? WHERE id = ?", (now(), p['lesson_id']))
@@ -328,7 +328,7 @@ def retire(con, ref):
         raise ValueError('P%d is %s, not installed' % (p['id'], p['status']))
     if p['installed_path'] and _ours(p['installed_path'], p['id']):
         shutil.rmtree(p['installed_path'])
-    con.execute('BEGIN')
+    con.execute('BEGIN IMMEDIATE')
     con.execute("UPDATE promotions SET status = 'retired', decided = ? WHERE id = ?", (now(), p['id']))
     con.execute("UPDATE lessons SET status = 'active', updated_at = ? WHERE id = ? AND status = 'promoted'",
                 (now(), p['lesson_id']))
