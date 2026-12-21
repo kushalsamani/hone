@@ -7,7 +7,9 @@ observation is never allowed to rewrite or end a lesson that newer evidence has 
 
 Adapted from the consolidation design in Hindsight (github.com/hindsightai/hindsight, MIT).
 """
+from . import embed
 from .llm import LLMError, LimitReached, extract_json
+from .retrieve import rrf
 from .store import day, fts_query, get_lesson, now
 
 EFFECTS = ('repeats', 'changes', 'ends')
@@ -44,13 +46,23 @@ def pending(con, limit):
                        (limit,)).fetchall()
 
 
-def candidates(con, obs, k=5):
+def candidates(con, obs, k=5, similar=()):
+    """Lessons this observation might touch: keyword (BM25) matches fused with meaning matches when available."""
     q = fts_query('%s %s' % (obs['text'], obs['paths'] or ''))
-    if not q:
-        return []
-    return con.execute(
-        "SELECT l.* FROM lessons_fts f JOIN lessons l ON l.id = f.rowid "
-        "WHERE lessons_fts MATCH ? AND l.status = 'active' ORDER BY bm25(lessons_fts) LIMIT ?", (q, k)).fetchall()
+    keyword = [r[0] for r in con.execute(
+        "SELECT l.id FROM lessons_fts f JOIN lessons l ON l.id = f.rowid "
+        "WHERE lessons_fts MATCH ? AND l.status = 'active' ORDER BY bm25(lessons_fts) LIMIT ?", (q, k * 2))] if q else []
+    fused = rrf(keyword, list(similar))
+    ids = sorted(fused, key=lambda i: -fused[i])[:k]
+    return [get_lesson(con, i) for i in ids]
+
+
+def gather(con, rows):
+    """(observation, candidates) for a batch; one local embedding pass for the whole batch."""
+    similar = [()] * len(rows)
+    if rows and embed.available():
+        similar = embed.search_many(con, embed.encode([r['text'] for r in rows]))
+    return [(obs, candidates(con, obs, similar=sim)) for obs, sim in zip(rows, similar)]
 
 
 def build_prompt(batch):
@@ -133,6 +145,7 @@ def apply_results(con, batch, results):
                     effect = 'repeats'
                 elif _link(con, lid, obs, 'changes'):
                     con.execute('UPDATE lessons SET text = ?, updated_at = ? WHERE id = ?', (new_text, now(), lid))
+                    con.execute('DELETE FROM lesson_vectors WHERE lesson_id = ?', (lid,))
                     con.execute('INSERT INTO lesson_history (lesson_id, effect, old_text, new_text, observation_id, '
                                 'ts) VALUES (?,?,?,?,?,?)', (lid, 'changes', lesson['text'], new_text, obs['id'], now()))
                     actions.append(('~', obs, lid, new_text))
@@ -158,7 +171,7 @@ def apply_results(con, batch, results):
     return actions
 
 
-def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=print):
+def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=print, record=True):
     """Consolidate up to `limit` pending observations. Each batch is its own transaction, so an interrupted run
     keeps what it finished. With dry_run the model is still called but nothing is written."""
     stats = {'observations': 0, 'llm_calls': 0, 'cost_usd': 0.0, 'actions': {}, 'status': 'ok', 'note': ''}
@@ -169,7 +182,7 @@ def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=pr
             break
         con.execute('BEGIN')
         try:
-            batch = [(obs, candidates(con, obs)) for obs in rows[start:start + batch_size]]
+            batch = gather(con, rows[start:start + batch_size])
             stats['llm_calls'] += 1
             text, cost = llm(build_prompt(batch))
             stats['cost_usd'] += cost or 0.0
@@ -177,6 +190,7 @@ def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=pr
             if not isinstance(parsed, dict) or not isinstance(parsed.get('results'), list):
                 raise LLMError('reply was not {"results": [...]}: %r' % (text or '')[:200])
             actions = apply_results(con, batch, parsed['results'])
+            embed.sync(con)        # new and rewritten lessons are findable by meaning in the very next batch
         except LimitReached as e:
             con.execute('ROLLBACK')
             stats['status'], stats['note'] = 'limited', str(e)[:200]
@@ -193,7 +207,7 @@ def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=pr
             stats['actions'][sym] = stats['actions'].get(sym, 0) + 1
             log('%s %-10s %-6s %s' % (sym, obs['source_ref'][:10], 'L%d' % lid if lid else '', txt[:140]))
         stats['observations'] += len(batch) - sum(1 for a in actions if a[0] == '?')
-    if not dry_run:
+    if record and not dry_run:
         con.execute('INSERT INTO runs (ts, kind, observations, llm_calls, cost_usd, status, note) '
                     'VALUES (?,?,?,?,?,?,?)', (now(), 'consolidate', stats['observations'], stats['llm_calls'],
                                                stats['cost_usd'], stats['status'], stats['note']))

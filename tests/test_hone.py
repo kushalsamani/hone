@@ -7,8 +7,10 @@ import unittest
 from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+os.environ['HONE_EMBED'] = '0'   # tests never load the real model; EmbedTest injects a fake
 
-from hone import consolidate, retrieve, sources, stats, store  # noqa: E402
+from hone import audit, consolidate, embed, retrieve, runner, sources, stats, store  # noqa: E402
+from datetime import datetime  # noqa: E402
 from hone.llm import LimitReached, extract_json  # noqa: E402
 
 
@@ -223,6 +225,106 @@ class MiscTest(unittest.TestCase):
         obs(con, 'B1', 'thing', '2026-01-01')
         consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'do the thing'}]), log=quiet)
         self.assertIn('2026-01', stats.report(con))
+
+
+class RunnerTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        os.environ['HONE_HOME'] = self.home
+        os.environ['HONE_NO_NOTIFY'] = '1'
+        self.cfg = dict(runner.DEFAULTS, import_recall=False, hours='', chunk_calls=2, check_every_calls=1,
+                        batch_size=1)
+
+    def tearDown(self):
+        os.environ.pop('HONE_HOME', None)
+
+    def test_hours(self):
+        self.assertTrue(runner.in_hours('17:00-23:59', datetime(2026, 1, 1, 18, 0)))
+        self.assertFalse(runner.in_hours('17:00-23:59', datetime(2026, 1, 1, 11, 0)))
+        self.assertTrue(runner.in_hours('22:00-06:00', datetime(2026, 1, 1, 2, 0)))
+        cfg = dict(runner.DEFAULTS, ignore_hours_until='2026-01-01T23:59')
+        self.assertTrue(runner.hours_ok(cfg, datetime(2026, 1, 1, 11, 0)))
+        self.assertFalse(runner.hours_ok(cfg, datetime(2026, 1, 2, 11, 0)))
+
+    def test_parse_usage_and_thresholds(self):
+        line = json.dumps({'type': 'assistant', 'message': {'usage_report': {'rate_limits': {'limits': [
+            {'kind': 'session', 'percent': 71, 'resets_at': 'x'}, {'kind': 'weekly_all', 'percent': 5}]}}}})
+        u = runner.parse_usage(['not json', line])
+        self.assertEqual((u['session'], u['weekly']), (71, 5))
+        self.assertIn('session', runner.over(runner.DEFAULTS, u))
+        self.assertIsNone(runner.over(runner.DEFAULTS, {'session': 10, 'weekly': 49}))
+        self.assertIn('week', runner.over(runner.DEFAULTS, {'session': 10, 'weekly': 50}))
+        self.assertEqual(runner.over(runner.DEFAULTS, None), 'plan usage unreadable')
+
+    def test_tick_consolidates_audits_and_pauses(self):
+        con = fresh()
+        for i in range(4):
+            obs(con, 'B%d' % i, 'distinct fact %d' % i, '2026-01-0%d' % (i + 1))
+        seq = iter([10, 10, 75, 75])
+        usage = lambda: {'session': next(seq), 'weekly': 1}
+        make = Scripted([{'fact': 1, 'new_lesson': 'lesson a'}], [{'fact': 1, 'new_lesson': 'lesson b'}])
+        judge = lambda p: (json.dumps({'verdicts': [{'item': 1, 'ok': True}, {'item': 2, 'ok': True}]}), 0.0)
+        out = runner.tick(con, self.cfg, usage, make, judge, log=quiet)
+        self.assertTrue(out.startswith('paused: session 75%'), out)
+        self.assertEqual(con.execute('SELECT COUNT(*) FROM lessons').fetchone()[0], 2)
+        self.assertEqual(con.execute('SELECT COUNT(*) FROM audits').fetchone()[0], 2)
+        r = con.execute("SELECT * FROM runs WHERE kind = 'run'").fetchone()
+        self.assertEqual((r['session_start'], r['llm_calls'], r['observations']), (10, 3, 2))
+
+    def test_quality_halt(self):
+        con = fresh()
+        for i in range(6):
+            obs(con, 'B%d' % i, 'fact %d' % i, '2026-01-0%d' % (i + 1))
+        cfg = dict(self.cfg, chunk_calls=1, batch_size=6)
+        make = Scripted([{'fact': n, 'new_lesson': 'lesson %d' % n} for n in range(1, 7)])
+        judge = lambda p: (json.dumps({'verdicts': [{'item': n, 'ok': n > 2} for n in range(1, 7)]}), 0.0)
+        out = runner.tick(con, cfg, lambda: {'session': 0, 'weekly': 0}, make, judge, log=quiet)
+        self.assertIn('quality halt', out)
+        self.assertTrue(runner.tick(con, cfg, lambda: {'session': 0, 'weekly': 0}, make, judge, log=quiet)
+                        .startswith('halted'))
+
+    def test_outside_hours_and_unreadable_usage_do_nothing(self):
+        con = fresh()
+        obs(con, 'B1', 'x', '2026-01-01')
+        cfg = dict(self.cfg, hours='17:00-23:59')
+        self.assertEqual(runner.tick(con, cfg, lambda: None, None, None, now_fn=lambda: datetime(2026, 1, 1, 9),
+                                     log=quiet), 'outside hours')
+        self.assertEqual(runner.tick(con, self.cfg, lambda: None, None, None, log=quiet),
+                         'paused: plan usage unreadable')
+
+
+class GuardTest(unittest.TestCase):
+    def test_store_refuses_git_repo(self):
+        d = tempfile.mkdtemp()
+        os.mkdir(os.path.join(d, '.git'))
+        with self.assertRaises(ValueError):
+            store.connect(os.path.join(d, 'sub', 'hone.db'))
+
+
+try:
+    import numpy as np
+except ImportError:
+    np = None
+
+
+@unittest.skipIf(np is None, 'numpy not installed')
+class EmbedTest(unittest.TestCase):
+    def setUp(self):
+        vocab = ['node', 'pin', 'version', 'lock', 'release', 'docker', 'upload']
+        embed._encoder = lambda texts: [[1.0 if w in t.lower() else 0.0 for w in vocab] for t in texts]
+
+    def tearDown(self):
+        embed._encoder = None
+
+    def test_meaning_match_finds_reworded_lesson(self):
+        con = fresh()
+        obs(con, 'B1', 'pin node version', '2026-01-01')
+        consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'Pin the node version'}]), log=quiet)
+        self.assertEqual(con.execute('SELECT COUNT(*) FROM lesson_vectors').fetchone()[0], 1)
+        obs(con, 'B2', 'lock Node release', '2026-01-02')   # no shared content word with the lesson but "node"
+        llm = Scripted([{'fact': 1, 'effects': [{'lesson': 1, 'effect': 'repeats'}]}])
+        consolidate.run(con, llm, log=quiet)
+        self.assertIn('LESSON 1', llm.prompts[0])
 
 
 if __name__ == '__main__':

@@ -1,0 +1,231 @@
+"""`hone run`: one scheduled tick. Safe to start every few minutes; it decides for itself whether to work.
+
+  1. one runner at a time (file lock); stop if a quality halt is in place
+  2. import new observations from recall (no LLM) and embed new lessons (local)
+  3. nothing pending -> exit
+  4. outside the allowed hours -> exit (unless an override is in force)
+  5. plan usage from `claude -p /usage` (no model call): session >= pause % or week >= pause % -> exit
+  6. consolidate in chunks; re-check hours and usage every few calls; grade each chunk; halt if too much is wrong
+
+Usage limits are shared with your own work, so the thresholds leave you the rest of the window.
+"""
+import fcntl
+import json
+import os
+import shutil
+import subprocess
+from datetime import datetime
+
+from . import audit, consolidate, embed, llm, sources, store
+
+DEFAULTS = {
+    'hours': '17:00-23:59',            # local time; "" means any time
+    'ignore_hours_until': '',          # local ISO datetime; work outside the hours until then (a one-off backlog)
+    'session_pause_pct': 70,
+    'weekly_pause_pct': 50,
+    'chunk_calls': 50,                 # LLM calls between quality checks
+    'check_every_calls': 5,            # re-check hours and usage this often
+    'batch_size': 8,
+    'audit_max_wrong': 0.10,
+    'consolidate_model': 'sonnet',
+    'audit_model': 'sonnet',
+    'import_recall': True,
+    'recall_db': '~/.claude-tools/recall/recall.db',
+    'recall_kinds': 'gotcha,feedback',
+}
+
+
+def config():
+    cfg = dict(DEFAULTS)
+    p = os.path.join(store.home(), 'config.json')
+    if os.path.exists(p):
+        with open(p) as f:
+            cfg.update(json.load(f))
+    return cfg
+
+
+def halt_path():
+    return os.path.join(store.home(), 'HALT')
+
+
+def in_hours(spec, t):
+    """'17:00-23:59' against a datetime; a start after the end wraps past midnight; '' is always."""
+    if not spec:
+        return True
+    a, b = spec.split('-')
+    cur = t.strftime('%H:%M')
+    return a <= cur <= b if a <= b else (cur >= a or cur <= b)
+
+
+def hours_ok(cfg, t=None):
+    t = t or datetime.now()
+    until = cfg.get('ignore_hours_until')
+    if until and t <= datetime.fromisoformat(until):
+        return True
+    return in_hours(cfg.get('hours', ''), t)
+
+
+def parse_usage(stream_lines):
+    """Pull the plan's session and weekly percentages out of `claude -p /usage` stream-json output."""
+    for line in stream_lines:
+        try:
+            o = json.loads(line)
+        except ValueError:
+            continue
+        rep = None
+        if isinstance(o.get('message'), dict):
+            rep = o['message'].get('usage_report')
+        rep = rep or o.get('usage_report')
+        if not isinstance(rep, dict):
+            continue
+        out = {}
+        for lim in (rep.get('rate_limits') or {}).get('limits') or []:
+            if lim.get('kind') == 'session':
+                out['session'], out['session_resets'] = lim.get('percent'), lim.get('resets_at')
+            elif lim.get('kind') == 'weekly_all':
+                out['weekly'], out['weekly_resets'] = lim.get('percent'), lim.get('resets_at')
+        if 'session' in out:
+            out.setdefault('weekly', 0)
+            return out
+    return None
+
+
+def usage():
+    """Current plan usage, or None when it cannot be read (then nothing runs: unknown is not safe)."""
+    cmd = ['claude', '-p', '/usage', '--safe-mode', '--tools', '', '--output-format', 'stream-json', '--verbose',
+           '--no-session-persistence']
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120, cwd='/')
+    except (FileNotFoundError, subprocess.TimeoutExpired):
+        return None
+    return parse_usage(r.stdout.splitlines())
+
+
+def over(cfg, u):
+    if u is None:
+        return 'plan usage unreadable'
+    if u['session'] >= cfg['session_pause_pct']:
+        return 'session %s%% >= %s%% (resets %s)' % (u['session'], cfg['session_pause_pct'], u.get('session_resets'))
+    if u['weekly'] >= cfg['weekly_pause_pct']:
+        return 'week %s%% >= %s%% (resets %s)' % (u['weekly'], cfg['weekly_pause_pct'], u.get('weekly_resets'))
+    return None
+
+
+def notify(msg):
+    if shutil.which('osascript') and not os.environ.get('HONE_NO_NOTIFY'):
+        subprocess.run(['osascript', '-e', 'display notification %s with title "hone"' % json.dumps(msg)],
+                       capture_output=True)
+
+
+class Log:
+    def __init__(self):
+        d = os.path.join(store.home(), 'logs')
+        os.makedirs(d, exist_ok=True)
+        self.f = open(os.path.join(d, 'run.log'), 'a')
+
+    def __call__(self, msg):
+        self.f.write('%s %s\n' % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), msg))
+        self.f.flush()
+
+
+def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, now_fn=datetime.now, log=None):
+    """One scheduled pass. Returns a short status string."""
+    cfg = cfg or config()
+    log = log or Log()
+    if os.path.exists(halt_path()):
+        return 'halted: ' + open(halt_path()).read().strip()
+    if cfg.get('import_recall'):
+        db = os.path.expanduser(cfg['recall_db'])
+        if os.path.exists(db):
+            got = sources.import_recall(con, db, [k for k in cfg['recall_kinds'].split(',') if k])
+            if any(got.values()):
+                log('imported from recall: %s' % got)
+    embed.sync(con)
+    pending = len(consolidate.pending(con, 1))
+    if not pending:
+        return 'nothing pending'
+    if not hours_ok(cfg, now_fn()):
+        return 'outside hours'
+    u0 = usage_fn()
+    why = over(cfg, u0)
+    if why:
+        return 'paused: ' + why
+    if shutil.which('caffeinate'):
+        subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())])
+    consolidate_llm = consolidate_llm or llm.backend(cfg['consolidate_model'])
+    audit_llm = audit_llm or llm.backend(cfg['audit_model'])
+    started = store.now()
+    run_id = con.execute('INSERT INTO runs (ts, kind, status, started, session_start, weekly_start) VALUES (?,?,?,?,?,?)',
+                         (started, 'run', 'running', started, u0['session'], u0['weekly'])).lastrowid
+    calls = observed = 0
+    cost = 0.0
+    status = 'ok'
+    while status == 'ok':
+        chunk_start, chunk_calls = store.now(), 0
+        while chunk_calls < cfg['chunk_calls']:
+            step = min(cfg['check_every_calls'], cfg['chunk_calls'] - chunk_calls)
+            s = consolidate.run(con, consolidate_llm, limit=step * cfg['batch_size'], batch_size=cfg['batch_size'],
+                                max_calls=step, record=False, log=log)
+            embed.sync(con)
+            chunk_calls += s['llm_calls']
+            calls += s['llm_calls']
+            observed += s['observations']
+            cost += s['cost_usd']
+            if s['status'] in ('limited', 'failed'):
+                status = '%s: %s' % (s['status'], s['note'])
+                break
+            if not consolidate.pending(con, 1):
+                status = 'done'
+                break
+            if not hours_ok(cfg, now_fn()):
+                status = 'stopped: outside hours'
+                break
+            why = over(cfg, usage_fn())
+            if why:
+                status = 'paused: ' + why
+                break
+        if chunk_calls:
+            try:
+                checked, wrong, acost = audit.check(con, audit_llm, chunk_start, run_id)
+            except llm.LLMError as e:
+                checked, wrong, acost = 0, 0, 0.0
+                log('audit failed: %s' % e)
+            calls += 1 if checked else 0
+            cost += acost
+            log('audit: %d checked, %d wrong' % (checked, wrong))
+            if checked >= 5 and wrong / checked > cfg['audit_max_wrong']:
+                msg = 'quality halt: %d of %d sampled changes judged wrong (run %d)' % (wrong, checked, run_id)
+                with open(halt_path(), 'w') as f:
+                    f.write(msg + '\n')
+                notify(msg + '. See `hone status`.')
+                status = msg
+    u1 = usage_fn()
+    con.execute('UPDATE runs SET status = ?, ended = ?, observations = ?, llm_calls = ?, cost_usd = ?, '
+                'session_end = ?, weekly_end = ? WHERE id = ?',
+                (status, store.now(), observed, calls, cost, (u1 or {}).get('session'), (u1 or {}).get('weekly'),
+                 run_id))
+    if status == 'done' and con.execute('SELECT COUNT(*) FROM observations').fetchone()[0] > 500 \
+            and not con.execute("SELECT value FROM meta WHERE key = 'backfill_done'").fetchone():
+        con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('backfill_done', ?)", (store.now(),))
+        notify('Backfill finished: every observation is consolidated. `hone stats` has the numbers.')
+    return '%s (%d observations, %d calls)' % (status, observed, calls)
+
+
+def main():
+    os.makedirs(store.home(), exist_ok=True)
+    lockfile = open(os.path.join(store.home(), 'run.lock'), 'a')
+    try:
+        fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return 'another run is in progress'
+    log = Log()
+    con = store.connect()
+    try:
+        result = tick(con, log=log)
+    except Exception as e:  # a scheduled job must leave a trace, not a silent exit
+        log('error: %r' % e)
+        raise
+    finally:
+        con.close()
+    log('tick: ' + result)
+    return result

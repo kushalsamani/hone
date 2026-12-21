@@ -7,13 +7,15 @@
   hone lessons [--task TEXT] [--paths P ...] [--scope S] [--budget TOKENS] [--json]
   hone show L12
   hone stats
+  hone run                 one scheduled tick (see runner.py); hone status; hone resume (clear a quality halt)
+  hone embed               embed every lesson that has no vector yet
 """
 import argparse
 import json
 import os
 import sys
 
-from . import consolidate, llm, retrieve, sources, stats, store
+from . import consolidate, embed, llm, retrieve, runner, sources, stats, store
 
 DEFAULT_RECALL_DB = '~/.claude-tools/recall/recall.db'
 
@@ -77,6 +79,31 @@ def cmd_show(a, con):
             print('  %s %s: %s' % (store.day(h['ts']), h['effect'], h['old_text'] or ''))
 
 
+def cmd_status(a, con):
+    cfg = runner.config()
+    halt = runner.halt_path()
+    pend = con.execute('SELECT COUNT(*) FROM observations WHERE consolidated_at IS NULL').fetchone()[0]
+    print('pending observations: %d' % pend)
+    print('halted: %s' % (open(halt).read().strip() if os.path.exists(halt) else 'no'))
+    print('hours: %s%s' % (cfg['hours'] or 'any', '  (override until %s)' % cfg['ignore_hours_until']
+                           if cfg.get('ignore_hours_until') else ''))
+    print('pause at: session %s%%, week %s%%' % (cfg['session_pause_pct'], cfg['weekly_pause_pct']))
+    print('meaning match: %s' % ('on (%s)' % embed.MODEL if embed.available() else 'off (keywords only)'))
+    print('audits: %s' % runner.audit.summary(con))
+    for r in con.execute("SELECT * FROM runs WHERE kind = 'run' ORDER BY id DESC LIMIT 5"):
+        print('  run %d %s..%s  %s obs  %s calls  session %s->%s%%  week %s->%s%%  %s'
+              % (r['id'], (r['started'] or '')[5:16], (r['ended'] or '')[11:16], r['observations'], r['llm_calls'],
+                 r['session_start'], r['session_end'], r['weekly_start'], r['weekly_end'], r['status']))
+
+
+def cmd_resume(a, con):
+    if os.path.exists(runner.halt_path()):
+        os.remove(runner.halt_path())
+        print('halt cleared; the next tick resumes')
+    else:
+        print('not halted')
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(prog='hone', description='Make a coding agent better over time.')
     sub = p.add_subparsers(dest='cmd', required=True)
@@ -107,14 +134,23 @@ def main(argv=None):
     s = sub.add_parser('show', help='one lesson with its sources and history')
     s.add_argument('ref')
     sub.add_parser('stats', help='baseline and learning-curve numbers')
+    sub.add_parser('run', help='one scheduled tick: import, check hours and plan usage, consolidate, audit')
+    sub.add_parser('status', help='pending work, halt state, schedule, recent runs')
+    sub.add_parser('resume', help='clear a quality halt')
+    sub.add_parser('embed', help='embed lessons that have no vector yet')
     a = p.parse_args(argv)
+    if a.cmd == 'run':                 # owns its lock and connection
+        print(runner.main())
+        return
     con = store.connect()
     try:
         if a.cmd == 'stats':
             print(stats.report(con))
+        elif a.cmd == 'embed':
+            print('embedded %d lessons' % embed.sync(con) if embed.available() else 'embeddings not installed')
         else:
             {'import': cmd_import, 'add': cmd_add, 'consolidate': cmd_consolidate, 'lessons': cmd_lessons,
-             'show': cmd_show}[a.cmd](a, con)
+             'show': cmd_show, 'status': cmd_status, 'resume': cmd_resume}[a.cmd](a, con)
     except (llm.LLMError, FileNotFoundError, ValueError) as e:
         sys.exit('hone: %s' % e)
     finally:

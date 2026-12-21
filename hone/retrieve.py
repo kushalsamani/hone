@@ -6,6 +6,7 @@ back the lesson, and lessons are added in order until the budget is spent.
 """
 from datetime import date
 
+from . import embed
 from .store import day, fts_query
 
 RRF_K = 60
@@ -48,11 +49,15 @@ def lessons_for(con, task='', paths=(), scope=None, budget=1000, depth=50, today
         strong = [r[0] for r in con.execute(
             "SELECT id FROM lessons WHERE status = 'active' AND scope = ? "
             "ORDER BY proof_count DESC, last_seen DESC LIMIT ?", (scope, depth))]
-    if not keyword and not strong:
+    meaning = []
+    text = ' '.join([task or ''] + list(paths or ())).strip()
+    if text and embed.available():
+        meaning = embed.search_many(con, embed.encode([text]), k=depth)[0]
+    if not keyword and not strong and not meaning:
         strong = [r[0] for r in con.execute(
             "SELECT id FROM lessons WHERE status = 'active' ORDER BY proof_count DESC, last_seen DESC LIMIT ?",
             (depth,))]
-    fused = rrf(keyword, strong)
+    fused = rrf(keyword, strong, meaning)
     if not fused:
         return []
     marks = ','.join('?' * len(fused))

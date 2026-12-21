@@ -67,6 +67,21 @@ CREATE TABLE IF NOT EXISTS runs (
   status TEXT,
   note TEXT
 );
+CREATE TABLE IF NOT EXISTS lesson_vectors (
+  lesson_id INTEGER PRIMARY KEY REFERENCES lessons(id),
+  model TEXT NOT NULL,
+  vec BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audits (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL,
+  run_id INTEGER,
+  kind TEXT NOT NULL,
+  lesson_id INTEGER,
+  observation_id INTEGER,
+  ok INTEGER NOT NULL,
+  reason TEXT
+);
 CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
   text, scope, paths, content='lessons', content_rowid='id', tokenize='porter unicode61');
 CREATE TRIGGER IF NOT EXISTS lessons_ai AFTER INSERT ON lessons BEGIN
@@ -102,16 +117,39 @@ def db_path():
     return os.path.join(home(), 'hone.db')
 
 
+RUN_COLUMNS = {'started': 'TEXT', 'ended': 'TEXT', 'session_start': 'INTEGER', 'session_end': 'INTEGER',
+               'weekly_start': 'INTEGER', 'weekly_end': 'INTEGER'}
+
+
+def inside_git_repo(path):
+    """True when `path` sits in a git working tree, where a stray `git add` could publish the store."""
+    d = os.path.dirname(os.path.abspath(path))
+    while True:
+        if os.path.exists(os.path.join(d, '.git')):
+            return True
+        parent = os.path.dirname(d)
+        if parent == d:
+            return False
+        d = parent
+
+
 def connect(path=None):
-    """Open (and if needed create) the store. Transactions are managed explicitly by callers."""
+    """Open (and if needed create) the store. Transactions are managed explicitly by callers.
+    Refuses to keep the store inside a git repository: the data stays on this machine, never in a commit."""
     path = path or db_path()
     if path != ':memory:':
+        if inside_git_repo(path):
+            raise ValueError('refusing to keep the store inside a git repository: %s (set HONE_HOME elsewhere)' % path)
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
     con = sqlite3.connect(path, timeout=10, isolation_level=None)
     con.row_factory = sqlite3.Row
     con.execute('PRAGMA journal_mode=WAL')
     con.execute('PRAGMA foreign_keys=ON')
     con.executescript(SCHEMA)
+    have = {r[1] for r in con.execute('PRAGMA table_info(runs)')}
+    for col, typ in RUN_COLUMNS.items():
+        if col not in have:
+            con.execute('ALTER TABLE runs ADD COLUMN %s %s' % (col, typ))
     return con
 
 

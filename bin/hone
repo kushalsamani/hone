@@ -1,4 +1,7 @@
 #!/bin/sh
 # Run hone from a checkout without installing it. Symlink this file onto your PATH.
+# Uses hone's own environment when it exists (made by scripts/install-embeddings.sh), else python3.
 here=$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/.." && pwd)
-PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m hone "$@"
+py="${HONE_HOME:-$HOME/.hone}/venv/bin/python"
+[ -x "$py" ] || py=python3
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m hone "$@"

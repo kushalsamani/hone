@@ -26,7 +26,7 @@ outside call is to an LLM during consolidation, through the `claude` CLI you alr
 
 | | |
 |---|---|
-| **Milestone 1** (this) | import, consolidation, retrieval, stats |
+| **Milestone 1** (done) | import, consolidation, retrieval, stats, optional local meaning-match, a scheduled runner that respects your plan's usage limits, a quality check on every chunk |
 | Milestone 2 | outcome tracking: log every lesson shown to an agent, and whether it was followed or the mistake happened again |
 | Milestone 3 | promotion: a lesson that keeps being needed becomes a skill, a hook or a test, after replay over past sessions and human approval; then it stops costing context |
 | Milestone 4 | forgetting: retire lessons that are never relevant, cap the active set |
@@ -41,7 +41,23 @@ hone stats
 ```
 
 Python 3.10 or newer with SQLite FTS5 (standard in python.org, Homebrew and most Linux builds). Data lives in
-`~/.hone/hone.db`; set `HONE_HOME` to put it elsewhere, for example one store per account.
+`~/.hone/hone.db`; set `HONE_HOME` to put it elsewhere, for example one store per account. hone refuses to keep the
+store inside a git repository. Your data never leaves your machine through hone: no sync, no export, no telemetry.
+(Consolidation sends observation text to the LLM you configure, through your own login.)
+
+Optional, recommended: match lessons by meaning as well as by words. This creates `~/.hone/venv` with
+[fastembed](https://github.com/qdrant/fastembed) and downloads `BAAI/bge-small-en-v1.5` once (about 64 MB
+quantized, runs on CPU, offline afterwards):
+
+```bash
+~/Projects/hone/scripts/install-embeddings.sh
+```
+
+Schedule it (macOS). Every 15 minutes `hone run` decides for itself whether to work, and exits in seconds when not:
+
+```bash
+LABEL=local.hone.run ~/Projects/hone/scripts/install-launchd.sh
+```
 
 ## Use
 
@@ -57,7 +73,33 @@ hone consolidate --max-calls 50         # cap the spend of one run
 hone lessons --task "fix flaky upload test" --paths api/upload.py --budget 800
 hone show L12                           # a lesson, the observations behind it, and its history
 hone stats                              # counts, compression, repeat rate by month, spend
+hone run                                # one scheduled tick (what launchd runs)
+hone status                             # pending work, schedule, halt state, recent runs with usage used
+hone resume                             # clear a quality halt after looking at it
 ```
+
+### The scheduled runner
+
+Each tick: one runner at a time; import anything new from recall; embed new lessons; then, only if work is pending
+and the time is inside `hours`, read your plan usage with `claude -p /usage` (a local command, no model call) and
+pause when the 5-hour session is at `session_pause_pct` or the week at `weekly_pause_pct`. It consolidates in chunks
+of `chunk_calls`, re-checking hours and usage every `check_every_calls`. After each chunk a second call grades a
+sample of what changed (every rewrite, ending and merge, plus new lessons at random); if more than
+`audit_max_wrong` of the sample is wrong it halts and notifies you, because that means something systematic.
+Each run records its duration, calls and the usage before and after, so `hone status` shows what a day of
+learning costs. Usage is shared with your own work, so the same window holds both.
+
+`~/.hone/config.json` (all optional):
+
+| key | default | |
+|---|---|---|
+| `hours` | `17:00-23:59` | local time window; `""` for any time; wraps past midnight if start > end |
+| `ignore_hours_until` | | local ISO time; work outside `hours` until then, for a one-off backlog |
+| `session_pause_pct` / `weekly_pause_pct` | 70 / 50 | pause thresholds |
+| `chunk_calls` / `check_every_calls` / `batch_size` | 50 / 5 / 8 | |
+| `audit_max_wrong` | 0.10 | |
+| `consolidate_model` / `audit_model` | `sonnet` / `sonnet` | judgment stays on the stronger model |
+| `import_recall`, `recall_db`, `recall_kinds` | on, `~/.claude-tools/recall/recall.db`, `gotcha,feedback` | |
 
 Consolidation goes oldest first, eight observations per LLM call, each batch in its own transaction. An
 interrupted run keeps what it finished; when the account's usage limit is reached it stops cleanly and the next
