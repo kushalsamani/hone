@@ -120,30 +120,13 @@ def write_report(name, text):
     return path
 
 
-def notify(msg, report=None):
-    """A macOS alert with an "Open report" button. It runs detached, so the runner never waits on a click.
-    (Plain notifications from osascript open a blank Script Editor when clicked, which helps nobody.)"""
-    if not shutil.which('osascript') or os.environ.get('HONE_NO_NOTIFY'):
-        return
-    if report:
-        script = ('set r to display alert "hone" message %s buttons {"Dismiss", "Open report"} '
-                  'default button "Open report" giving up after 43200\n'
-                  'if button returned of r is "Open report" then do shell script "open -t " & quoted form of %s'
-                  % (json.dumps(msg), json.dumps(report)))
-    else:
-        script = 'display alert "hone" message %s giving up after 43200' % json.dumps(msg)
-    subprocess.Popen(['osascript', '-e', script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                     start_new_session=True)
-
-
 def halt_report(con, run_id, checked, wrong):
     lines = ['# hone stopped itself: quality check failed', '',
              '%d of %d sampled changes in run %d were judged wrong (limit: %d%%).' % (
                  wrong, checked, run_id, 100 * DEFAULTS['audit_max_wrong']),
-             'Nothing more is written until the halt is cleared, so no further damage is possible.', '',
-             '**Nothing is required from you.** In any Claude session, say "look at the hone halt": the wrong items',
-             'below, the run log (~/.hone/logs/run.log) and `hone status` are enough to find the cause, fix it,',
-             'roll the run back if needed and resume. To continue unchanged instead: `hone resume`.', '',
+             'The chunk was rolled back automatically, so none of its changes remain. Nothing more is written until',
+             'the halt is cleared. This report is for the agent that fixes the cause (the items below, the run log',
+             '~/.hone/logs/run.log, `hone status`); the person using hone has nothing to do.', '',
              '## Items judged wrong', '']
     for a in con.execute('SELECT a.kind, a.reason, o.source_ref, o.text otext, l.text ltext FROM audits a '
                          'JOIN observations o ON o.id = a.observation_id LEFT JOIN lessons l ON l.id = a.lesson_id '
@@ -231,10 +214,10 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
             log('audit: %d checked, %d wrong' % (checked, wrong))
             if checked >= 5 and wrong / checked > cfg['audit_max_wrong']:
                 msg = 'quality halt: %d of %d sampled changes judged wrong (run %d)' % (wrong, checked, run_id)
+                report = write_report('halt', halt_report(con, run_id, checked, wrong))
+                undone = consolidate.rollback_since(con, chunk_start)
                 with open(halt_path(), 'w') as f:
-                    f.write(msg + '\n')
-                notify(msg + '. Nothing more is written until it is cleared.',
-                       write_report('halt', halt_report(con, run_id, checked, wrong)))
+                    f.write('%s; chunk rolled back %s; report %s\n' % (msg, undone, report))
                 status = msg
     u1 = usage_fn()
     con.execute('UPDATE runs SET status = ?, ended = ?, observations = ?, llm_calls = ?, cost_usd = ?, '
@@ -244,9 +227,7 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
     if status == 'done' and con.execute('SELECT COUNT(*) FROM observations').fetchone()[0] > 500 \
             and not con.execute("SELECT value FROM meta WHERE key = 'backfill_done'").fetchone():
         con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('backfill_done', ?)", (store.now(),))
-        from . import stats
-        notify('Backfill finished: every observation is consolidated.',
-               write_report('backfill-done', '# hone backfill finished\n\n```\n%s\n```\n' % stats.report(con)))
+        log('backfill finished')
     return '%s (%d observations, %d calls)' % (status, observed, calls)
 
 

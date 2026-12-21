@@ -63,7 +63,7 @@ class ConsolidationTest(unittest.TestCase):
         llm = Scripted([{'fact': 1, 'effects': [{'lesson': lesson['id'], 'effect': 'repeats'}]}])
         consolidate.run(con, llm, log=quiet)
         self.assertIn('LESSON %d' % lesson['id'], llm.prompts[0], 'the existing lesson must be offered as a candidate')
-        self.assertEqual(store.get_lesson(con, lesson['id'])['proof_count'], 2)
+        self.assertEqual(store.get_lesson(con, lesson['id'])['proof_count'], 1, 'consolidation never merges')
 
         obs(con, 'B3', 'Payments migration check now runs in CI, also run it before deploying billing', '2026-03-01')
         consolidate.run(con, Scripted([{'fact': 1, 'effects': [
@@ -71,7 +71,7 @@ class ConsolidationTest(unittest.TestCase):
             log=quiet)
         l = store.get_lesson(con, lesson['id'])
         self.assertEqual(l['text'], 'Run the migration check before deploying payments or billing')
-        self.assertEqual(l['proof_count'], 3)
+        self.assertEqual(l['proof_count'], 2)
         self.assertEqual(l['last_seen'], '2026-03-01')
         self.assertEqual(con.execute("SELECT old_text FROM lesson_history WHERE effect='changes'").fetchone()[0],
                          'Run the migration check before deploying payments')
@@ -302,6 +302,8 @@ class RunnerTest(unittest.TestCase):
         judge = lambda p: (json.dumps({'verdicts': [{'item': n, 'ok': n > 2} for n in range(1, 7)]}), 0.0)
         out = runner.tick(con, cfg, lambda: {'session': 0, 'weekly': 0}, make, judge, log=quiet)
         self.assertIn('quality halt', out)
+        self.assertEqual(con.execute('SELECT COUNT(*) FROM lessons').fetchone()[0], 0, 'the bad chunk is rolled back')
+        self.assertEqual(len(consolidate.pending(con, 10)), 6)
         self.assertTrue(runner.tick(con, cfg, lambda: {'session': 0, 'weekly': 0}, make, judge, log=quiet)
                         .startswith('halted'))
 
@@ -344,9 +346,9 @@ class EmbedTest(unittest.TestCase):
         consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'Pin the node version'}]), log=quiet)
         self.assertEqual(con.execute('SELECT COUNT(*) FROM lesson_vectors').fetchone()[0], 1)
         obs(con, 'B2', 'lock Node release', '2026-01-02')   # no shared content word with the lesson but "node"
-        llm = Scripted([{'fact': 1, 'effects': [{'lesson': 1, 'effect': 'repeats'}]}])
+        llm = Scripted([{'fact': 1, 'effects': [{'lesson': 1, 'effect': 'ends'}]}])
         consolidate.run(con, llm, log=quiet)
-        self.assertIn('LESSON 1', llm.prompts[0])
+        self.assertIn('LESSON 1', llm.prompts[0], 'a reworded lesson must be offered as a candidate')
 
 
 if __name__ == '__main__':

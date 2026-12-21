@@ -75,7 +75,8 @@ hone show L12                           # a lesson, the observations behind it, 
 hone stats                              # counts, compression, repeat rate by month, spend
 hone run                                # one scheduled tick (what launchd runs)
 hone status                             # pending work, schedule, halt state, recent runs with usage used
-hone resume                             # clear a quality halt after looking at it
+hone resume                             # clear a quality halt once its cause is fixed
+hone rollback RUN                       # undo everything consolidation wrote since a run began (backs up first)
 ```
 
 ### The scheduled runner
@@ -85,7 +86,9 @@ and the time is inside `hours`, read your plan usage with `claude -p /usage` (a 
 pause when the 5-hour session is at `session_pause_pct` or the week at `weekly_pause_pct`. It consolidates in chunks
 of `chunk_calls`, re-checking hours and usage every `check_every_calls`. After each chunk a second call grades a
 sample of what changed (every rewrite, ending and merge, plus new lessons at random); if more than
-`audit_max_wrong` of the sample is wrong it halts and notifies you, because that means something systematic.
+`audit_max_wrong` of the sample is wrong it rolls that chunk back and halts, because that means something
+systematic. It does not interrupt you: the halt and its report (`~/.hone/reports/`) are for the agent that fixes
+the cause.
 Each run records its duration, calls and the usage before and after, so `hone status` shows what a day of
 learning costs. Usage is shared with your own work, so the same window holds both.
 

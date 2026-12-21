@@ -12,7 +12,7 @@ from .llm import LLMError, LimitReached, extract_json
 from .retrieve import rrf
 from .store import day, fts_query, get_lesson, now
 
-EFFECTS = ('repeats', 'changes', 'ends')
+EFFECTS = ('changes', 'ends')     # merging is the dedup pass's job (hone/dedup.py), never consolidation's
 PROOF_EFFECTS = ('created', 'repeats', 'changes')
 DETAIL_CHARS = 600
 
@@ -20,17 +20,14 @@ PROMPT = """You maintain a small set of durable LESSONS that make a coding agent
 Each FACT below was recorded from real work: a bug and the rule that prevents it, feedback from a person, a decision,
 or a note. Compare each fact with the CANDIDATE LESSONS listed under it.
 
-Most facts are new lessons. Give an effect on a candidate only in these cases:
-- repeats: the lesson, exactly as written, already tells an agent to do what this fact teaches. Nothing specific in
-  the fact (a check, a command, a file, a condition) would be lost if the fact were dropped. A lesson that is broader,
-  narrower or about a different check is NOT a repeat, even when both are about verifying or the same system.
+Most facts are new lessons. Give an effect on a candidate only in these two cases:
 - changes: the fact corrects or updates this lesson's own rule (a value changed, a condition was wrong). Give new_text:
   the lesson as it should now read. new_text must not be broader than the old text plus the fact, must keep everything
   still true, and must never combine two different checks into one lesson.
 - ends: the fact says this lesson no longer applies (the thing was removed, the rule was lifted).
 With every effect give why: under 12 words naming the rule the fact and the lesson share.
-When unsure, write a new lesson. A near-duplicate is merged later by a separate, careful pass; a wrong merge loses the
-fact's specific lesson for good.
+Do not record that a fact merely repeats a lesson, even an identical one: write it as a new lesson. A separate, careful
+pass compares near-duplicate lessons side by side and merges them; merging here loses the fact's specific check.
 
 If the fact teaches something reusable that no candidate covers, write new_lesson: one sentence, imperative, specific
 enough to act on and general enough to apply next time. Keep the names of systems, files and commands needed to act on
@@ -220,13 +217,18 @@ def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=pr
 
 
 def rollback(con, run_id):
-    """Undo everything consolidation wrote since run `run_id` started: lessons it created are deleted, lessons it
-    rewrote or ended get their earlier text back, its links and audits go, and its observations become pending
-    again. Back up ~/.hone/hone.db first; this cannot be undone."""
+    """Undo everything consolidation wrote since run `run_id` started. Back up ~/.hone/hone.db first."""
     row = con.execute('SELECT started, ts FROM runs WHERE id = ?', (run_id,)).fetchone()
     if not row:
         raise ValueError('no run %s' % run_id)
-    since = row['started'] or row['ts']
+    out = rollback_since(con, row['started'] or row['ts'])
+    con.execute("UPDATE runs SET status = 'rolled back: ' || COALESCE(status, '') WHERE id >= ?", (run_id,))
+    return out
+
+
+def rollback_since(con, since):
+    """Undo everything consolidation wrote since `since`: lessons it created are deleted, lessons it rewrote or
+    ended get their earlier text back, its links and audits go, and its observations become pending again."""
     con.execute('BEGIN')
     try:
         created = [r[0] for r in con.execute(
@@ -251,7 +253,6 @@ def rollback(con, run_id):
                     "s.lesson_id = lessons.id), first_seen)")
         pending = con.execute('UPDATE observations SET consolidated_at = NULL WHERE consolidated_at >= ?',
                               (since,)).rowcount
-        con.execute("UPDATE runs SET status = 'rolled back: ' || COALESCE(status, '') WHERE id >= ?", (run_id,))
         con.execute('COMMIT')
     except Exception:
         con.execute('ROLLBACK')
