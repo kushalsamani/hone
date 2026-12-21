@@ -158,6 +158,7 @@ def main(argv=None):
     s = sub.add_parser('show', help='one lesson with its sources and history')
     s.add_argument('ref')
     sub.add_parser('stats', help='baseline and learning-curve numbers')
+    sub.add_parser('mcp', help='serve lessons to any MCP client over stdio (local only)')
     sub.add_parser('run', help='one scheduled tick: import, check hours and plan usage, consolidate, audit')
     sub.add_parser('status', help='pending work, halt state, schedule, recent runs')
     sub.add_parser('resume', help='clear a quality halt')
@@ -175,6 +176,10 @@ def main(argv=None):
     s.add_argument('what', choices=['outcomes'])
     s.add_argument('--n', type=int, default=100)
     a = p.parse_args(argv)
+    if a.cmd == 'mcp':                 # long-lived stdio server; owns its connection
+        from . import mcp
+        mcp.serve()
+        return
     if a.cmd == 'run':                 # owns its lock and connection
         print(runner.main())
         return

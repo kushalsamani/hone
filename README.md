@@ -120,6 +120,16 @@ run resumes.
 | `claude` (default) | `claude -p --safe-mode --tools ""`: no CLAUDE.md, hooks, skills or tools load, so the call pays only for its own prompt. Model from `--model` or `HONE_MODEL` (default `sonnet`). |
 | `cmd` | Any command that reads the prompt on stdin and prints the reply: `HONE_LLM_CMD="..."`. |
 
+## Any agent: MCP server
+
+`hone mcp` serves the same store to any MCP client over stdio, locally: `lessons_for` (the lessons that fit a task),
+`show_lesson`, and `record_observation` (consolidated on the next scheduled run). It opens no network connection.
+
+```jsonc
+// Cursor: ~/.cursor/mcp.json        Claude Code: claude mcp add --scope user hone -- ~/Projects/hone/bin/hone mcp
+{ "mcpServers": { "hone": { "command": "/absolute/path/to/hone/bin/hone", "args": ["mcp"] } } }
+```
+
 ## How consolidation decides
 
 For each observation, hone finds up to five active lessons by BM25 and asks the model what the observation does to

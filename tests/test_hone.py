@@ -589,6 +589,27 @@ class OutcomesTest(unittest.TestCase):
         self.assertEqual(con.execute('SELECT COUNT(*) FROM lesson_uses WHERE outcome IS NOT NULL').fetchone()[0], 0)
 
 
+class McpTest(unittest.TestCase):
+    def test_initialize_list_call(self):
+        import io
+        from hone import mcp
+        con = fresh()
+        obs(con, 'B1', 'docker ports clash', '2026-01-01')
+        consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'Check docker ports before compose up'}]), log=quiet)
+        ask = lambda m, p=None, i=1: mcp.handle(con, {'jsonrpc': '2.0', 'id': i, 'method': m, 'params': p or {}})
+        self.assertEqual(ask('initialize', {'protocolVersion': '2025-03-26'})['result']['protocolVersion'], '2025-03-26')
+        self.assertIsNone(mcp.handle(con, {'jsonrpc': '2.0', 'method': 'notifications/initialized'}))
+        self.assertEqual({t['name'] for t in ask('tools/list')['result']['tools']},
+                         {'lessons_for', 'show_lesson', 'record_observation'})
+        r = ask('tools/call', {'name': 'lessons_for', 'arguments': {'task': 'compose up fails on docker ports'}})
+        self.assertIn('Check docker ports', r['result']['content'][0]['text'])
+        r = ask('tools/call', {'name': 'record_observation', 'arguments': {'text': 'Pin node', 'kind': 'gotcha'}})
+        self.assertFalse(r['result']['isError'])
+        self.assertEqual(len(consolidate.pending(con, 10)), 1)
+        self.assertTrue(ask('tools/call', {'name': 'show_lesson', 'arguments': {'id': 'L99'}})['result']['isError'])
+        self.assertEqual(ask('nope')['error']['code'], -32601)
+
+
 class GuardTest(unittest.TestCase):
     def test_store_refuses_git_repo(self):
         d = tempfile.mkdtemp()
