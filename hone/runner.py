@@ -170,6 +170,9 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
     log = log or Log()
     if os.path.exists(halt_path()):
         return 'halted: ' + open(halt_path()).read().strip()
+    # We hold the run lock, so a run still marked 'running' was cut short (crash, sleep, kill): say so.
+    con.execute("UPDATE runs SET status = 'interrupted', ended = COALESCE(ended, ?) WHERE status = 'running'",
+                (store.now(),))
     if cfg.get('import_recall'):
         db = os.path.expanduser(cfg['recall_db'])
         if os.path.exists(db):
