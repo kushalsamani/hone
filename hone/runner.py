@@ -111,10 +111,46 @@ def over(cfg, u):
     return None
 
 
-def notify(msg):
-    if shutil.which('osascript') and not os.environ.get('HONE_NO_NOTIFY'):
-        subprocess.run(['osascript', '-e', 'display notification %s with title "hone"' % json.dumps(msg)],
-                       capture_output=True)
+def write_report(name, text):
+    d = os.path.join(store.home(), 'reports')
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, '%s-%s.md' % (datetime.now().strftime('%Y%m%d-%H%M'), name))
+    with open(path, 'w') as f:
+        f.write(text)
+    return path
+
+
+def notify(msg, report=None):
+    """A macOS alert with an "Open report" button. It runs detached, so the runner never waits on a click.
+    (Plain notifications from osascript open a blank Script Editor when clicked, which helps nobody.)"""
+    if not shutil.which('osascript') or os.environ.get('HONE_NO_NOTIFY'):
+        return
+    if report:
+        script = ('set r to display alert "hone" message %s buttons {"Dismiss", "Open report"} '
+                  'default button "Open report" giving up after 43200\n'
+                  'if button returned of r is "Open report" then do shell script "open -t " & quoted form of %s'
+                  % (json.dumps(msg), json.dumps(report)))
+    else:
+        script = 'display alert "hone" message %s giving up after 43200' % json.dumps(msg)
+    subprocess.Popen(['osascript', '-e', script], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def halt_report(con, run_id, checked, wrong):
+    lines = ['# hone stopped itself: quality check failed', '',
+             '%d of %d sampled changes in run %d were judged wrong (limit: %d%%).' % (
+                 wrong, checked, run_id, 100 * DEFAULTS['audit_max_wrong']),
+             'Nothing more is written until the halt is cleared, so no further damage is possible.', '',
+             '**Nothing is required from you.** In any Claude session, say "look at the hone halt": the wrong items',
+             'below, the run log (~/.hone/logs/run.log) and `hone status` are enough to find the cause, fix it,',
+             'roll the run back if needed and resume. To continue unchanged instead: `hone resume`.', '',
+             '## Items judged wrong', '']
+    for a in con.execute('SELECT a.kind, a.reason, o.source_ref, o.text otext, l.text ltext FROM audits a '
+                         'JOIN observations o ON o.id = a.observation_id LEFT JOIN lessons l ON l.id = a.lesson_id '
+                         'WHERE a.run_id = ? AND a.ok = 0', (run_id,)):
+        lines += ['- **%s** (%s): %s' % (a['kind'], a['source_ref'], a['reason']),
+                  '  - source: %s' % a['otext'][:300], '  - lesson: %s' % (a['ltext'] or '')[:300], '']
+    return '\n'.join(lines)
 
 
 class Log:
@@ -197,7 +233,8 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
                 msg = 'quality halt: %d of %d sampled changes judged wrong (run %d)' % (wrong, checked, run_id)
                 with open(halt_path(), 'w') as f:
                     f.write(msg + '\n')
-                notify(msg + '. See `hone status`.')
+                notify(msg + '. Nothing more is written until it is cleared.',
+                       write_report('halt', halt_report(con, run_id, checked, wrong)))
                 status = msg
     u1 = usage_fn()
     con.execute('UPDATE runs SET status = ?, ended = ?, observations = ?, llm_calls = ?, cost_usd = ?, '
@@ -207,7 +244,9 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
     if status == 'done' and con.execute('SELECT COUNT(*) FROM observations').fetchone()[0] > 500 \
             and not con.execute("SELECT value FROM meta WHERE key = 'backfill_done'").fetchone():
         con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('backfill_done', ?)", (store.now(),))
-        notify('Backfill finished: every observation is consolidated. `hone stats` has the numbers.')
+        from . import stats
+        notify('Backfill finished: every observation is consolidated.',
+               write_report('backfill-done', '# hone backfill finished\n\n```\n%s\n```\n' % stats.report(con)))
     return '%s (%d observations, %d calls)' % (status, observed, calls)
 
 

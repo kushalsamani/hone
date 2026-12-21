@@ -138,6 +138,8 @@ def main(argv=None):
     sub.add_parser('status', help='pending work, halt state, schedule, recent runs')
     sub.add_parser('resume', help='clear a quality halt')
     sub.add_parser('embed', help='embed lessons that have no vector yet')
+    s = sub.add_parser('rollback', help='undo everything consolidation wrote since a run started (back up first)')
+    s.add_argument('run', type=int)
     a = p.parse_args(argv)
     if a.cmd == 'run':                 # owns its lock and connection
         print(runner.main())
@@ -146,6 +148,13 @@ def main(argv=None):
     try:
         if a.cmd == 'stats':
             print(stats.report(con))
+        elif a.cmd == 'rollback':
+            import shutil
+            backup = store.db_path() + '.bak-before-rollback-run%d' % a.run
+            shutil.copy2(store.db_path(), backup)
+            print('backup: %s' % backup)
+            print(consolidate.rollback(con, a.run))
+            embed.sync(con)
         elif a.cmd == 'embed':
             print('embedded %d lessons' % embed.sync(con) if embed.available() else 'embeddings not installed')
         else:

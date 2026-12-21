@@ -20,17 +20,17 @@ PROMPT = """You maintain a small set of durable LESSONS that make a coding agent
 Each FACT below was recorded from real work: a bug and the rule that prevents it, feedback from a person, a decision,
 or a note. Compare each fact with the CANDIDATE LESSONS listed under it.
 
-For each candidate, decide whether the fact touches THAT lesson's own rule. Give an effect only when it does:
-- repeats: the fact is the same specific mistake or rule as the lesson: following the lesson would have prevented the
-  fact's problem, or the fact states the lesson's rule again.
-- changes: the fact revises this lesson's own rule (corrects, narrows or extends the same rule). Give new_text: the
-  lesson as it should now read, keeping everything from the old text that is still true. Never use changes to attach
-  a different rule to a lesson; a different rule is a new lesson.
+Most facts are new lessons. Give an effect on a candidate only in these cases:
+- repeats: the lesson, exactly as written, already tells an agent to do what this fact teaches. Nothing specific in
+  the fact (a check, a command, a file, a condition) would be lost if the fact were dropped. A lesson that is broader,
+  narrower or about a different check is NOT a repeat, even when both are about verifying or the same system.
+- changes: the fact corrects or updates this lesson's own rule (a value changed, a condition was wrong). Give new_text:
+  the lesson as it should now read. new_text must not be broader than the old text plus the fact, must keep everything
+  still true, and must never combine two different checks into one lesson.
 - ends: the fact says this lesson no longer applies (the thing was removed, the rule was lifted).
-Sharing a tool, a system or an area is NOT enough for any effect. With every effect give why: under 12 words naming
-the rule the fact and the lesson share.
-When unsure between an effect and a new lesson, write the new lesson. A near-duplicate costs little and can be merged
-later; a wrong merge or rewrite loses a lesson.
+With every effect give why: under 12 words naming the rule the fact and the lesson share.
+When unsure, write a new lesson. A near-duplicate is merged later by a separate, careful pass; a wrong merge loses the
+fact's specific lesson for good.
 
 If the fact teaches something reusable that no candidate covers, write new_lesson: one sentence, imperative, specific
 enough to act on and general enough to apply next time. Keep the names of systems, files and commands needed to act on
@@ -86,8 +86,7 @@ def build_prompt(batch):
         if cands:
             parts.append('  CANDIDATE LESSONS:')
             for c in cands:
-                parts.append('  - LESSON %d (confirmed %dx, last seen %s): %s'
-                             % (c['id'], c['proof_count'], day(c['last_seen']), c['text']))
+                parts.append('  - LESSON %d: %s' % (c['id'], c['text']))
         else:
             parts.append('  CANDIDATE LESSONS: none')
         parts.append('')
@@ -218,3 +217,43 @@ def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=pr
                     'VALUES (?,?,?,?,?,?,?)', (now(), 'consolidate', stats['observations'], stats['llm_calls'],
                                                stats['cost_usd'], stats['status'], stats['note']))
     return stats
+
+
+def rollback(con, run_id):
+    """Undo everything consolidation wrote since run `run_id` started: lessons it created are deleted, lessons it
+    rewrote or ended get their earlier text back, its links and audits go, and its observations become pending
+    again. Back up ~/.hone/hone.db first; this cannot be undone."""
+    row = con.execute('SELECT started, ts FROM runs WHERE id = ?', (run_id,)).fetchone()
+    if not row:
+        raise ValueError('no run %s' % run_id)
+    since = row['started'] or row['ts']
+    con.execute('BEGIN')
+    try:
+        created = [r[0] for r in con.execute(
+            "SELECT lesson_id FROM lesson_history WHERE effect = 'created' AND ts >= ?", (since,))]
+        restore = {}
+        for h in con.execute("SELECT lesson_id, old_text FROM lesson_history WHERE ts >= ? AND effect IN "
+                             "('changes', 'ends') ORDER BY id", (since,)):
+            if h['lesson_id'] not in created:
+                restore.setdefault(h['lesson_id'], h['old_text'])
+        for lid, text in restore.items():
+            con.execute("UPDATE lessons SET text = ?, status = 'active', valid_to = NULL WHERE id = ?", (text, lid))
+            con.execute('DELETE FROM lesson_vectors WHERE lesson_id = ?', (lid,))
+        con.execute('DELETE FROM lesson_sources WHERE ts >= ?', (since,))
+        con.execute('DELETE FROM lesson_history WHERE ts >= ?', (since,))
+        con.execute('DELETE FROM audits WHERE ts >= ?', (since,))
+        for lid in created:
+            con.execute('DELETE FROM lesson_vectors WHERE lesson_id = ?', (lid,))
+            con.execute('DELETE FROM lessons WHERE id = ?', (lid,))
+        con.execute("UPDATE lessons SET proof_count = (SELECT COUNT(*) FROM lesson_sources s WHERE s.lesson_id = "
+                    "lessons.id AND s.effect IN ('created', 'repeats', 'changes')), last_seen = COALESCE((SELECT "
+                    "MAX(o.ts) FROM lesson_sources s JOIN observations o ON o.id = s.observation_id WHERE "
+                    "s.lesson_id = lessons.id), first_seen)")
+        pending = con.execute('UPDATE observations SET consolidated_at = NULL WHERE consolidated_at >= ?',
+                              (since,)).rowcount
+        con.execute("UPDATE runs SET status = 'rolled back: ' || COALESCE(status, '') WHERE id >= ?", (run_id,))
+        con.execute('COMMIT')
+    except Exception:
+        con.execute('ROLLBACK')
+        raise
+    return {'deleted': len(created), 'restored': len(restore), 'pending_again': pending}

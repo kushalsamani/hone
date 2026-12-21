@@ -155,6 +155,28 @@ class ConsolidationTest(unittest.TestCase):
         self.assertEqual(len(consolidate.pending(con, 10)), 1)
 
 
+class RollbackTest(unittest.TestCase):
+    def test_rollback_restores_and_requeues(self):
+        con = fresh()
+        obs(con, 'B1', 'old cache rule', '2026-01-01')
+        consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'original cache rule'}]), log=quiet)
+        con.execute("INSERT INTO runs (ts, kind, started) VALUES ('9999-01-01T00:00:00Z', 'run', '0000')")
+        run_id = con.execute('SELECT MAX(id) FROM runs').fetchone()[0]
+        import time
+        time.sleep(0.01)
+        con.execute("UPDATE runs SET started = ? WHERE id = ?", (store.now(), run_id))
+        time.sleep(0.01)
+        obs(con, 'B2', 'newer cache rule', '2026-02-01')
+        obs(con, 'B3', 'another fact', '2026-02-02')
+        consolidate.run(con, Scripted([{'fact': 1, 'effects': [{'lesson': 1, 'effect': 'changes', 'new_text': 'bad'}]},
+                                       {'fact': 2, 'new_lesson': 'wrong lesson'}]), log=quiet)
+        r = consolidate.rollback(con, run_id)
+        self.assertEqual((r['deleted'], r['restored'], r['pending_again']), (1, 1, 2))
+        l = store.get_lesson(con, 1)
+        self.assertEqual((l['text'], l['proof_count']), ('original cache rule', 1))
+        self.assertEqual(con.execute('SELECT COUNT(*) FROM lessons').fetchone()[0], 1)
+
+
 class RetrievalTest(unittest.TestCase):
     def setUp(self):
         self.con = fresh()
