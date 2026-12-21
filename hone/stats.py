@@ -41,6 +41,18 @@ def report(con):
                    "SUM(outcome IS 'violated') v, SUM(outcome IS 'not_applicable') na FROM lesson_uses "
                    "WHERE lesson_id IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10"):
             out.append('  L%-5d %4d %4d %4d %4d %4d' % (r['lesson_id'], r['n'], r['f'], r['i'], r['v'], r['na']))
+    days = q("SELECT substr(started, 1, 10) d, COUNT(*) runs, SUM(observations) obs, SUM(llm_calls) calls, "
+             "SUM(cost_usd) cost, SUM((julianday(ended) - julianday(started)) * 1440) mins, "
+             "SUM(MAX(COALESCE(session_end, session_start) - session_start, 0)) sess, "
+             "MAX(weekly_end) - MIN(weekly_start) wk FROM runs WHERE kind = 'run' AND ended IS NOT NULL "
+             "AND status NOT LIKE 'rolled back%' GROUP BY 1 ORDER BY 1 DESC LIMIT 14")
+    if days:
+        out.append('cost of learning per day (UTC days; usage points include your own work in the same window):')
+        out.append('  day         runs   obs  calls  minutes  session pts  week pts  $ reported')
+        for r in days:
+            out.append('  %s  %4d  %4d  %5d  %7.0f  %11s  %8s  %10.2f' % (
+                r['d'], r['runs'], r['obs'] or 0, r['calls'] or 0, r['mins'] or 0, r['sess'] if r['sess'] is not None
+                else '?', r['wk'] if r['wk'] is not None else '?', r['cost'] or 0))
     calls, cost = con.execute("SELECT COALESCE(SUM(llm_calls), 0), COALESCE(SUM(cost_usd), 0) FROM runs").fetchone()
     out.append('LLM spend (consolidation, audits, outcomes): %d calls, $%.2f reported' % (calls, cost))
     return '\n'.join(out)
