@@ -1,4 +1,11 @@
-"""`hone hook prompt`: show the agent the few lessons that match what was just asked.
+"""Claude Code hooks (https://code.claude.com/docs/en/hooks.md), all fail-open: any error prints nothing and exits 0.
+
+  hone hook prompt    UserPromptSubmit: the few lessons that match what was just asked (below)
+  hone hook tool      PreToolUse: the message of each installed rule whose pattern matches the call. Advisory only: it
+                      adds context next to the tool result and never returns a permission decision.
+  hone hook session   SessionStart: the standing notes the user approved, about NOTE_TOKENS tokens at most
+
+`hone hook prompt`: show the agent the few lessons that match what was just asked.
 
 Claude Code runs it on every UserPromptSubmit (https://code.claude.com/docs/en/hooks.md). The hook's JSON arrives on
 stdin; what it prints as hookSpecificOutput.additionalContext is added to the agent's context beside the prompt.
@@ -7,13 +14,14 @@ thing it writes is one lesson_uses row per lesson (or notice) shown, so `hone ou
 
 A lesson shown unasked costs context on every prompt, so the bar is high: close in meaning when embeddings are
 installed, else at least two shared content words. One shared word ("today") is never enough.
-While learning is halted, the first prompt of each session also tells the agent (not the user) how to clear it.
+While learning is halted, the first prompt of each session also tells the agent (not the user) how to clear it, and
+while promotions wait for the user's yes, it tells the agent to ask in one short message.
 """
 import json
 import os
 import sys
 
-from . import embed, retrieve, runner, store
+from . import embed, promote, retrieve, runner, store
 
 MAX_LESSONS = 3
 MIN_WORDS = 4
@@ -67,6 +75,13 @@ def halt_notice(con, session_id):
             % (why, os.path.join(store.home(), 'reports'), CHECKOUT))
 
 
+def promote_notice(con, session_id):
+    """One line for the agent while promotions wait for the user, unless this session was already told; else None."""
+    if con.execute("SELECT 1 FROM lesson_uses WHERE session_id = ? AND surface = 'promote'", (session_id,)).fetchone():
+        return None
+    return promote.notice(con)
+
+
 def prompt_hook(stdin, stdout):
     if os.environ.get('HONE_OFF') == '1' or not os.path.exists(store.db_path()):
         return
@@ -75,14 +90,15 @@ def prompt_hook(stdin, stdout):
     budget = int(os.environ.get('HONE_INJECT_BUDGET', '250'))
     con = store.connect(timeout=1)              # a busy store costs a prompt at most a second
     try:
-        notice = halt_notice(con, session_id)
+        notice, ask = halt_notice(con, session_id), promote_notice(con, session_id)
         rows = pick(con, session_id, prompt, budget)
         con.executemany('INSERT INTO lesson_uses (ts, session_id, lesson_id, surface) VALUES (?, ?, ?, ?)',
                         ([(store.now(), session_id, None, 'halt')] if notice else []) +
+                        ([(store.now(), session_id, None, 'promote')] if ask else []) +
                         [(store.now(), session_id, r['id'], 'prompt') for r in rows])
     finally:
         con.close()
-    lines = [notice] if notice else []
+    lines = [x for x in (notice, ask) if x]
     if rows:
         lines += [HEADER] + ['- [L%d] %s' % (r['id'], r['text']) for r in rows]
     if lines:
@@ -90,9 +106,50 @@ def prompt_hook(stdin, stdout):
                                           'additionalContext': '\n'.join(lines)}}, stdout)
 
 
-def main(stdin=None, stdout=None):
-    """Fail open: whatever goes wrong, the prompt goes ahead without lessons."""
+def tool_hook(stdin, stdout):
+    if os.environ.get('HONE_OFF') == '1' or not os.path.exists(store.db_path()):
+        return
+    data = json.load(stdin)
+    con = store.connect(timeout=1)
     try:
-        prompt_hook(stdin or sys.stdin, stdout or sys.stdout)
+        hits = []
+        for p in con.execute("SELECT id, payload FROM promotions WHERE form = 'rule' AND status IN (?, ?)", promote.LIVE):
+            rule = json.loads(p['payload'])
+            if rule['tool'] == data.get('tool_name') and promote.matches(rule, data.get('tool_input')):
+                hits.append((p['id'], rule['message']))
+        con.executemany('UPDATE promotions SET last_matched = ? WHERE id = ?', [(store.now(), i) for i, _ in hits])
+    finally:
+        con.close()
+    if hits:                   # no permissionDecision: the call goes through the normal permission flow, untouched
+        json.dump({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': '\n'.join(
+            'hone rule P%d (from past work): %s' % h for h in hits)}}, stdout)
+
+
+def session_hook(stdin, stdout):
+    if os.environ.get('HONE_OFF') == '1' or not os.path.exists(store.db_path()):
+        return
+    stdin.read()
+    con = store.connect(timeout=1)
+    try:
+        notes = [json.loads(r[0])['text'] for r in con.execute(
+            "SELECT payload FROM promotions WHERE form = 'note' AND status IN (?, ?) ORDER BY decided, id", promote.LIVE)]
+    finally:
+        con.close()
+    lines, used = [], 0
+    for text in notes:
+        used += retrieve.tokens(text)
+        if used > promote.NOTE_TOKENS:
+            break
+        lines.append('- ' + text)
+    if lines:
+        json.dump({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': '\n'.join(
+            ['hone notes (standing, from past work):'] + lines)}}, stdout)
+
+
+def main(stdin=None, stdout=None, event='prompt'):
+    """Fail open: whatever goes wrong, the prompt, tool call or session goes ahead without hone."""
+    try:
+        {'prompt': prompt_hook, 'tool': tool_hook, 'session': session_hook}[event](stdin or sys.stdin,
+                                                                                   stdout or sys.stdout)
     except Exception:
         pass

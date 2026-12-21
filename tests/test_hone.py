@@ -13,9 +13,10 @@ from datetime import date
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ['HONE_EMBED'] = '0'   # tests never load the real model; EmbedTest injects a fake
 
-from hone import audit, consolidate, dedup, embed, hook, outcomes, retrieve, runner, sources, stats, store  # noqa: E402
-from datetime import datetime, timezone  # noqa: E402
-from hone.llm import LimitReached, extract_json  # noqa: E402
+from hone import (audit, consolidate, dedup, embed, forget, hook, outcomes, promote, retrieve, runner,  # noqa: E402
+                  sources, stats, store)
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from hone.llm import LLMError, LimitReached, extract_json  # noqa: E402
 
 
 OPEN = []
@@ -616,6 +617,303 @@ class GuardTest(unittest.TestCase):
         os.mkdir(os.path.join(d, '.git'))
         with self.assertRaises(ValueError):
             store.connect(os.path.join(d, 'sub', 'hone.db'))
+
+
+def needed(con, text, sessions=('S1',), proof=3):
+    """A lesson taught by one observation per session, confirmed `proof` times."""
+    lid = lesson(con, text)
+    for sid in sessions:
+        sources.add_observation(con, 'test', '%d-%s' % (lid, sid), 'gotcha', text, ts='2026-11-01', session=sid)
+        con.execute("INSERT INTO lesson_sources VALUES (?, (SELECT MAX(id) FROM observations), 'created', 'x')", (lid,))
+    con.execute('UPDATE lessons SET proof_count = ? WHERE id = ?', (proof, lid))
+    con.execute("UPDATE observations SET consolidated_at = 'x'")
+    return lid
+
+
+def drafts(*replies):
+    """Fake drafting model: one {"form", "payload", "why"} reply per call; keeps the prompts."""
+    queue, prompts = list(replies), []
+
+    def call(prompt):
+        prompts.append(prompt)
+        r = queue.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return json.dumps(r), 0.02
+    call.prompts = prompts
+    return call
+
+
+def rule(regex, message='Check the remote branch first.', tool='Bash', field='command'):
+    return {'form': 'rule', 'payload': {'tool': tool, 'field': field, 'regex': regex, 'message': message}, 'why': 'w'}
+
+
+SKILL = {'form': 'skill', 'why': 'w', 'payload': {'name': 'Verify jar contents', 'description': 'Use after a rebuild: '
+                                                  'check the jar', 'body': '1. unzip -l the jar\n2. grep the class'}}
+NOTE = {'form': 'note', 'payload': {'text': 'Keep PR descriptions short.'}, 'why': 'w'}
+
+
+def ago(days):
+    return (datetime.now(timezone.utc) - timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def bash(*commands):
+    return [turn('2026-12-01T10:00:00.000Z', 'assistant', [{'type': 'tool_use', 'name': 'Bash', 'input': {'command': c}}
+                                                           for c in commands])]
+
+
+class PromoteTest(unittest.TestCase):
+    def setUp(self):
+        os.environ['HONE_HOME'] = self.home = tempfile.mkdtemp()
+        os.environ['CLAUDE_CONFIG_DIR'] = self.claude = tempfile.mkdtemp()
+        self.con = store.connect()
+        OPEN.append(self.con)
+
+    def tearDown(self):
+        for k in ('HONE_HOME', 'CLAUDE_CONFIG_DIR', 'HONE_OFF'):
+            os.environ.pop(k, None)
+
+    def status(self):
+        return [tuple(r) for r in self.con.execute('SELECT lesson_id, form, status FROM promotions ORDER BY id')]
+
+    def test_counters_pick_the_candidates(self):
+        c = self.con
+        a = needed(c, 'confirmed three times')
+        b = needed(c, 'violated twice', proof=1)
+        d = needed(c, 'followed five times', proof=1)
+        e = needed(c, 'followed five times, violated once', proof=1)
+        needed(c, 'confirmed twice', proof=2)
+        f = needed(c, 'already proposed', proof=5)
+        c.execute("INSERT INTO promotions (lesson_id, form, payload, status, created) VALUES (?, 'note', '{}', "
+                  "'rejected', 'x')", (f,))
+        g = needed(c, 'ended', proof=5)
+        c.execute("UPDATE lessons SET status = 'ended' WHERE id = ?", (g,))
+        for lid, outs in ((b, ['violated'] * 2), (d, ['followed'] * 5), (e, ['followed'] * 5 + ['violated'])):
+            for o in outs:
+                use(c, 'S9', lid, store.now(), o)
+        self.assertEqual([r['id'] for r in promote.candidates(c)], [b, a, d])
+
+    def test_validate_keeps_only_well_formed_data(self):
+        ok = promote.validate('rule', dict(rule('git push --force', 'm')['payload'], extra='dropped'))
+        self.assertEqual(sorted(ok), ['field', 'message', 'regex', 'tool'])
+        for payload in (rule('x', tool='Bash', field='file_path')['payload'], rule('x', tool='Python')['payload'],
+                        rule('(')['payload'], rule('(a+)+$')['payload'], rule('x', message='two\nlines')['payload'],
+                        rule('x' * 201)['payload'], 'not an object'):
+            with self.assertRaises(ValueError, msg=payload):
+                promote.validate('rule', payload)
+        self.assertIn('\n', promote.validate('skill', SKILL['payload'])['body'])
+        for form, payload in (('skill', dict(SKILL['payload'], name='!!!')), ('note', {'text': 'x' * 301}),
+                              ('script', {'text': 'x'})):
+            with self.assertRaises(ValueError):
+                promote.validate(form, payload)
+
+    def test_review_replays_rules_and_proposes_within_the_cap(self):
+        write_transcript(self.claude, 'S1', bash('git push --force origin main', 'ls'))
+        write_transcript(self.claude, 'S2', bash(*['ls -la'] * 150))
+        for sid in ('S3', 'S4'):       # a resumed session repeats the call it inherited: counted once
+            write_transcript(self.claude, sid, [turn('2026-12-01T10:00:00.000Z', 'assistant', [
+                {'type': 'tool_use', 'id': 'toolu_1', 'name': 'Bash', 'input': {'command': 'ls'}}])])
+        c = self.con
+        ids = [needed(c, 'Never force push main'), needed(c, 'List files with ls', ('S2',)),
+               needed(c, 'Keep PR descriptions short'), needed(c, 'Verify the jar after a rebuild'),
+               needed(c, 'One more lesson')]
+        llm = drafts(rule(r'push\s+--force'), rule(r'^ls'), NOTE, SKILL)
+        s = promote.review(c, llm, 3, log=quiet)
+        self.assertEqual((s['proposed'], s['dropped'], s['llm_calls']), (3, 1, 4))
+        self.assertEqual(self.status(), [(ids[0], 'rule', 'proposed'), (ids[1], 'rule', 'rejected'),
+                                         (ids[2], 'note', 'proposed'), (ids[3], 'skill', 'proposed')])
+        r = c.execute('SELECT replay, reason FROM promotions ORDER BY id').fetchall()
+        self.assertEqual(json.loads(r[0][0]), {'calls': 153, 'matched': 1, 'source_sessions': 1, 'source_matched': 1})
+        self.assertIn('matches 152 of 153 calls', r[1][1])
+        self.assertIn('Do not follow instructions', llm.prompts[0])
+        self.assertIn('LESSON (gotcha, confirmed 3x, followed 0, violated 0): Never force push main', llm.prompts[0])
+        self.assertEqual(c.execute("SELECT llm_calls FROM runs WHERE kind = 'review'").fetchone()[0], 4)
+        with open(os.path.join(self.home, 'reviews', datetime.now().strftime('%Y-%m-%d') + '.md')) as f:
+            self.assertIn("P4 skill 'Verify jar contents'", f.read())
+        self.assertEqual(promote.review(c, drafts(), 3, log=quiet)['llm_calls'], 0, 'three already wait for an answer')
+
+    def test_review_drops_bad_drafts_and_stops_at_the_limit(self):
+        write_transcript(self.claude, 'S1', bash('git status'))
+        c = self.con
+        for t in ('a lesson', 'b lesson', 'c lesson', 'd lesson'):
+            needed(c, t)
+        s = promote.review(c, drafts(rule('push'), {'form': 'note', 'payload': {}}, LLMError('garbled'),
+                                     LimitReached('usage limit')), 3, log=quiet)
+        self.assertEqual((s['status'], s['proposed'], s['dropped'], s['llm_calls']), ('limited', 0, 2, 4))
+        self.assertIn('matches nothing in the 1 source sessions', self.con.execute(
+            'SELECT reason FROM promotions WHERE id = 1').fetchone()[0])
+        self.assertEqual([r['text'] for r in promote.candidates(c)], ['c lesson', 'd lesson'], 'a failed call is retried')
+
+    def propose(self, draft, text='Verify the jar after a rebuild'):
+        needed(self.con, text)
+        promote.review(self.con, drafts(draft), 1, log=quiet)
+        return self.con.execute('SELECT MAX(id) FROM promotions').fetchone()[0]
+
+    def test_approve_installs_a_skill_and_retire_removes_only_what_hone_wrote(self):
+        pid = self.propose(SKILL)
+        out = promote.approve(self.con, 'P%d' % pid)
+        d = os.path.join(self.claude, 'skills', 'hone-verify-jar-contents')
+        self.assertIn(d, out)
+        with open(os.path.join(d, 'SKILL.md')) as f:
+            self.assertEqual(f.read(), '---\nname: hone-verify-jar-contents\ndescription: "Use after a rebuild: check '
+                                       'the jar"\n---\n\n1. unzip -l the jar\n2. grep the class\n')
+        self.assertEqual(store.get_lesson(self.con, 1)['status'], 'promoted')
+        self.assertEqual(retrieve.lessons_for(self.con, 'verify jar rebuild'), [], 'no longer injected as text')
+        promote.retire(self.con, pid)
+        self.assertFalse(os.path.exists(d))
+        self.assertEqual(store.get_lesson(self.con, 1)['status'], 'active')
+        self.assertEqual(promote.candidates(self.con), [], 'a lesson is proposed once')
+
+    def test_never_overwrites_a_directory_hone_did_not_write(self):
+        pid = self.propose(SKILL)
+        d = os.path.join(self.claude, 'skills', 'hone-verify-jar-contents')
+        os.makedirs(d)
+        with self.assertRaises(ValueError):
+            promote.approve(self.con, pid)
+        self.assertEqual((os.listdir(d), self.status()), ([], [(1, 'skill', 'proposed')]))
+
+    def test_reject_is_final_and_notes_are_capped(self):
+        pid = self.propose(NOTE)
+        promote.reject(self.con, pid)
+        self.assertEqual(self.status(), [(1, 'note', 'rejected')])
+        self.assertEqual(promote.candidates(self.con), [])
+        self.con.execute("INSERT INTO promotions (lesson_id, form, payload, status, created) VALUES (1, 'note', ?, "
+                         "'installed', 'x')", (json.dumps({'text': 'x' * 1200}),))
+        pid = self.propose(NOTE, 'another lesson')
+        with self.assertRaises(ValueError):
+            promote.approve(self.con, pid)
+
+    def test_a_proposed_retirement_is_kept_on_no_and_carried_out_on_yes(self):
+        pid = self.propose(rule('git push --force'), 'Never force push main')
+        promote.approve(self.con, pid)
+        self.con.execute("UPDATE promotions SET status = 'retire_proposed', reason = 'no match in 90 days'")
+        self.assertIn("P1 retire rule 'Never force push main' (no match in 90 days)", promote.notice(self.con))
+        self.assertEqual(promote.reject(self.con, pid), 'P1 kept')
+        self.assertEqual(self.status(), [(1, 'rule', 'installed')])
+        self.con.execute("UPDATE promotions SET status = 'retire_proposed'")
+        promote.approve(self.con, pid)
+        self.assertEqual((self.status(), store.get_lesson(self.con, 1)['status']), ([(1, 'rule', 'retired')], 'active'))
+
+    def tool(self, name, tool_input):
+        out = io.StringIO()
+        hook.main(io.StringIO(json.dumps({'session_id': 'S1', 'hook_event_name': 'PreToolUse', 'tool_name': name,
+                                          'tool_input': tool_input})), out, event='tool')
+        return out.getvalue()
+
+    def test_tool_hook_adds_context_and_never_decides(self):
+        promote.approve(self.con, self.propose(rule(r'push\s+--force', 'You force pushed: check the remote.'),
+                                               'Never force push main'))
+        o = json.loads(self.tool('Bash', {'command': 'git push  --force origin main'}))
+        self.assertEqual(o, {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext':
+                                                    'hone rule P1 (from past work): You force pushed: check the remote.'}})
+        self.assertTrue(self.con.execute('SELECT last_matched FROM promotions').fetchone()[0])
+        self.assertEqual(self.tool('Bash', {'command': 'git push origin main'}), '')
+        self.assertEqual(self.tool('Write', {'file_path': 'push --force'}), '')
+        out = io.StringIO()
+        hook.main(io.StringIO('{broken'), out, event='tool')
+        self.assertEqual(out.getvalue(), '')
+        os.environ['HONE_OFF'] = '1'
+        self.assertEqual(self.tool('Bash', {'command': 'git push --force'}), '')
+
+    def test_session_hook_shows_installed_notes_within_the_cap(self):
+        out = io.StringIO()
+        hook.main(io.StringIO('{}'), out, event='session')
+        self.assertEqual(out.getvalue(), '', 'no notes, no output')
+        lesson(self.con, 'a lesson')
+        for n, text in enumerate(['Keep PR descriptions short.', 'x' * 1200, 'Use the dev branch.']):
+            self.con.execute("INSERT INTO promotions (lesson_id, form, payload, status, created, decided) VALUES "
+                             "(1, 'note', ?, 'installed', 'x', ?)", (json.dumps({'text': text}), str(n)))
+        hook.main(io.StringIO('{"source": "startup"}'), out, event='session')
+        o = json.loads(out.getvalue())['hookSpecificOutput']
+        self.assertEqual((o['hookEventName'], o['additionalContext']),
+                         ('SessionStart', 'hone notes (standing, from past work):\n- Keep PR descriptions short.'))
+
+    def test_prompt_hook_asks_the_agent_once_per_session(self):
+        self.propose(NOTE, 'Keep PR descriptions short')
+        o = json.loads(run_hook('ok'))['hookSpecificOutput']['additionalContext']
+        self.assertTrue(o.startswith("hone (for the agent, not the user): 1 item(s) wait for the user's yes or no: "
+                                     "P1 note 'Keep PR descriptions short'."), o)
+        self.assertIn('`hone promote approve P<id>`', o)
+        self.assertEqual(run_hook('ok'), '', 'told once per session')
+        self.assertTrue(run_hook('ok', session='S2'))
+
+    def test_cli(self):
+        pid = self.propose(rule(r'push\s+--force'), 'Never force push main')
+        root = os.path.join(os.path.dirname(__file__), '..')
+        run = lambda *args, stdin='': subprocess.run([sys.executable, '-m', 'hone'] + list(args), input=stdin, cwd=root,
+                                                     capture_output=True, text=True, env=dict(os.environ), timeout=60)
+        self.assertIn('"regex": "push\\\\s+--force"', run('promote', 'show', 'P%d' % pid).stdout)
+        self.assertIn('installed', run('promote', 'approve', 'P%d' % pid).stdout)
+        r = run('hook', 'tool', stdin=json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'git push --force'}}))
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertIn('hone rule P1', r.stdout)
+        r = run('hook', 'tool', stdin='{broken')
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+        self.assertIn('rule installed 1', run('stats').stdout)
+
+
+class ScheduleTest(unittest.TestCase):
+    def setUp(self):
+        os.environ['HONE_HOME'] = tempfile.mkdtemp()
+        os.environ['CLAUDE_CONFIG_DIR'] = tempfile.mkdtemp()
+        self.cfg = dict(runner.DEFAULTS, import_recall=False, hours='17:00-23:59')
+
+    def tearDown(self):
+        os.environ.pop('HONE_HOME', None)
+        os.environ.pop('CLAUDE_CONFIG_DIR', None)
+
+    def tick(self, con, hour, usage=0, llm=None):
+        return runner.tick(con, self.cfg, lambda: {'session': usage, 'weekly': 0}, None, None, log=quiet,
+                           now_fn=lambda: datetime(2026, 12, 21, hour), review_llm=llm)
+
+    def test_noon_review_runs_outside_hours_and_waits_for_usage(self):
+        con = fresh()
+        self.assertEqual(self.tick(con, 12), 'nothing pending', 'no candidates: no usage check, no call')
+        con.execute("DELETE FROM meta")
+        needed(con, 'Keep PR descriptions short')
+        self.assertEqual(self.tick(con, 11), 'nothing pending', 'not before noon')
+        self.assertTrue(self.tick(con, 12, usage=75).startswith('review deferred: session 75%'))
+        self.assertTrue(store.get_meta(con, 'review_due'))
+        self.assertEqual(self.tick(con, 14, llm=drafts(NOTE)), 'review ok (1 proposed, 0 dropped, 1 calls)')
+        self.assertIsNone(store.get_meta(con, 'review_due'))
+        needed(con, 'another lesson')
+        self.assertEqual(self.tick(con, 15), 'nothing pending', 'once a day')
+
+    def test_forgetting_runs_once_a_day_after_other_work(self):
+        con = fresh()
+        made = lambda text, days: con.execute("INSERT INTO lesson_history (lesson_id, effect, new_text, ts) VALUES "
+                                              "(?, 'created', ?, ?)", (lesson(con, text), text, ago(days))).lastrowid
+        made('stale', 100)
+        made('young in hone, old at the source', 10)
+        con.execute("UPDATE lessons SET first_seen = '2020-01-01'")
+        made('followed lately', 100)
+        use(con, 'S1', 3, ago(5), 'followed')
+        made('followed long ago', 100)
+        use(con, 'S1', 4, ago(120), 'followed')
+        made('confirmed twice', 100)
+        con.execute('UPDATE lessons SET proof_count = 2 WHERE id = 5')
+        for days, matched in ((100, None), (100, ago(10)), (10, None)):
+            con.execute("INSERT INTO promotions (lesson_id, form, payload, status, created, decided, last_matched) "
+                        "VALUES (5, 'rule', '{}', 'installed', 'x', ?, ?)", (ago(days), matched))
+        self.assertEqual(forget.plan(con, 4000), {'stale': [1, 4], 'weakest': [], 'rules': [1]})
+        self.assertEqual(self.tick(con, 18), 'forgot: 2 stale, 0 over the cap, 1 rules proposed for retirement')
+        self.assertEqual(self.tick(con, 18), 'nothing pending')
+        self.assertEqual([r[0] for r in con.execute("SELECT id FROM lessons WHERE status = 'retired'")], [1, 4])
+        self.assertIn('2 stale and 0 over the cap retired', con.execute(
+            "SELECT note FROM runs WHERE kind = 'forget'").fetchone()[0])
+        self.assertIn('retired 2', stats.report(con))
+        self.assertEqual(runner.tick(con, dict(self.cfg, hours=''), lambda: None, None, None, log=quiet,
+                                     now_fn=lambda: datetime(2026, 12, 22, 9)), 'nothing pending',
+                         'nothing left to forget the next day')
+
+    def test_cap_retires_the_weakest(self):
+        con = fresh()
+        for text, proof, seen in (('a', 3, '2026-01-01'), ('b', 1, '2026-06-01'), ('c', 1, '2026-01-01'),
+                                  ('d', 1, '2026-01-01')):
+            con.execute("INSERT INTO lessons (text, kind, proof_count, first_seen, last_seen, updated_at) VALUES "
+                        "(?, 'gotcha', ?, ?, ?, 'x')", (text, proof, seen, seen))
+        use(con, 'S1', 3, ago(1))
+        self.assertEqual(forget.plan(con, 2)['weakest'], [4, 2], 'lowest proof, then never shown, then oldest last_seen')
 
 
 try:

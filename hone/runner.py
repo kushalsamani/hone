@@ -8,6 +8,11 @@
   6. consolidate in chunks; re-check hours and usage every few calls; grade each chunk; halt if too much is wrong
   7. with consolidation and dedup idle: judge the outcomes of lessons shown in sessions that have gone quiet, at most
      check_every_calls sessions per tick (each tick re-checks hours and usage first)
+  8. with all of that idle, once a day: forget (hone/forget.py, no model call), inside the same hours and usage gates
+
+The daily promotion review runs from this same tick: the first tick at or after REVIEW_AT drafts proposals when
+candidates exist, whatever `hours` says (no second launchd job, lock or gate to keep in step). If usage is over the
+thresholds then, it is recorded as due and runs on the first tick where usage allows.
 
 Usage limits are shared with your own work, so the thresholds leave you the rest of the window.
 """
@@ -18,7 +23,9 @@ import shutil
 import subprocess
 from datetime import datetime
 
-from . import audit, consolidate, dedup, embed, llm, outcomes, sources, store
+from . import audit, consolidate, dedup, embed, forget, llm, outcomes, promote, sources, store
+
+REVIEW_AT = '12:00'               # local time of the daily promotion review
 
 DEFAULTS = {
     'hours': '17:00-23:59',            # local time; "" means any time
@@ -32,6 +39,9 @@ DEFAULTS = {
     'consolidate_model': 'sonnet',
     'audit_model': 'sonnet',
     'outcome_model': 'sonnet',         # `hone validate outcomes` may switch it to Haiku
+    'promote_model': 'sonnet',         # drafts a durable form for a lesson: judgment, so the stronger model
+    'review_cap': 3,                   # promotions waiting for the user's answer, at most
+    'max_active_lessons': 4000,
     'import_recall': True,
     'recall_db': '~/.claude-tools/recall/recall.db',
     'recall_kinds': 'gotcha,feedback',
@@ -163,8 +173,30 @@ class Log:
         self.f.flush()
 
 
+def review_tick(con, cfg, usage_fn, t, review_llm, log):
+    """The daily promotion review, when due. Returns a status string when it worked or was deferred, else None."""
+    if not (store.get_meta(con, 'review_due') or (t.strftime('%H:%M') >= REVIEW_AT and
+                                                  store.get_meta(con, 'review_last') != t.date().isoformat())):
+        return None
+    if len(promote.pending(con)) < cfg['review_cap'] and promote.candidates(con):
+        why = over(cfg, usage_fn())
+        if why:
+            store.set_meta(con, 'review_due', t.isoformat(timespec='minutes'))
+            return 'review deferred: ' + why
+        s = promote.review(con, review_llm or llm.backend(cfg['promote_model']), cfg['review_cap'], log=log)
+        if s['status'] == 'limited':
+            store.set_meta(con, 'review_due', t.isoformat(timespec='minutes'))
+            return 'review limited: ' + s['note']
+        out = 'review %s (%d proposed, %d dropped, %d calls)' % (s['status'], s['proposed'], s['dropped'], s['llm_calls'])
+    else:
+        out = None
+    store.set_meta(con, 'review_last', t.date().isoformat())
+    store.set_meta(con, 'review_due', None)
+    return out
+
+
 def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, now_fn=datetime.now, log=None,
-         outcome_llm=None):
+         outcome_llm=None, review_llm=None):
     """One scheduled pass. Returns a short status string."""
     cfg = cfg or config()
     log = log or Log()
@@ -180,9 +212,15 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
             if any(got.values()):
                 log('imported from recall: %s' % got)
     embed.sync(con)
+    t = now_fn()
+    reviewed = review_tick(con, cfg, usage_fn, t, review_llm, log)
+    if reviewed:
+        return reviewed
     busy = consolidate.pending(con, 1) or dedup.pairs(con, limit=1)
     due = {} if busy else outcomes.due(con)
-    if not busy and not due:
+    forgetting = not busy and not due and store.get_meta(con, 'forget_last') != t.date().isoformat() \
+        and any(forget.plan(con, cfg['max_active_lessons']).values())
+    if not busy and not due and not forgetting:
         return 'nothing pending'
     if not hours_ok(cfg, now_fn()):
         return 'outside hours'
@@ -190,6 +228,11 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
     why = over(cfg, u0)
     if why:
         return 'paused: ' + why
+    if forgetting:                 # everything else idle: once a day, no model call
+        p = forget.run(con, cfg['max_active_lessons'], log=log)
+        store.set_meta(con, 'forget_last', t.date().isoformat())
+        return 'forgot: %d stale, %d over the cap, %d rules proposed for retirement' % (
+            len(p['stale']), len(p['weakest']), len(p['rules']))
     if shutil.which('caffeinate'):
         subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())])
     if not busy:                   # consolidation and dedup idle: judge outcomes

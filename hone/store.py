@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS lessons (
   kind TEXT NOT NULL,
   scope TEXT,
   paths TEXT,
-  status TEXT NOT NULL DEFAULT 'active',      -- active | ended | merged
+  status TEXT NOT NULL DEFAULT 'active',      -- active | ended | merged | promoted | retired
   proof_count INTEGER NOT NULL DEFAULT 1,     -- observations that taught or confirmed it
   first_seen TEXT NOT NULL,
   last_seen TEXT NOT NULL,
@@ -93,6 +93,20 @@ CREATE TABLE IF NOT EXISTS lesson_uses (
   outcome_model TEXT                          -- the model that judged it, or 'signal' (the mistake was recorded again)
 );
 CREATE INDEX IF NOT EXISTS lesson_uses_session ON lesson_uses(session_id, lesson_id);
+-- A lesson turned into a durable form (hone/promote.py). Nothing is installed until the user says yes.
+CREATE TABLE IF NOT EXISTS promotions (
+  id INTEGER PRIMARY KEY,
+  lesson_id INTEGER NOT NULL REFERENCES lessons(id),
+  form TEXT NOT NULL,                         -- rule | skill | note
+  payload TEXT NOT NULL,                      -- JSON the model drafted and the code validated: data, never code
+  replay TEXT,                                -- JSON counts from replaying a rule over past transcripts
+  status TEXT NOT NULL,                       -- proposed | rejected | installed | retire_proposed | retired
+  created TEXT NOT NULL,
+  decided TEXT,
+  installed_path TEXT,                        -- the skill directory hone wrote
+  reason TEXT,                                -- why the model chose the form, or why hone dropped the draft
+  last_matched TEXT                           -- a rule's latest match in a tool call (for forgetting)
+);
 CREATE TABLE IF NOT EXISTS audits (
   id INTEGER PRIMARY KEY,
   ts TEXT NOT NULL,
@@ -209,6 +223,19 @@ def fts_query(text, limit=16):
 
 def get_lesson(con, lesson_id):
     return con.execute('SELECT * FROM lessons WHERE id=?', (lesson_id,)).fetchone()
+
+
+def get_meta(con, key):
+    r = con.execute('SELECT value FROM meta WHERE key = ?', (key,)).fetchone()
+    return r[0] if r else None
+
+
+def set_meta(con, key, value):
+    """None deletes the key."""
+    if value is None:
+        con.execute('DELETE FROM meta WHERE key = ?', (key,))
+    else:
+        con.execute('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)', (key, value))
 
 
 def parse_lesson_ref(ref):

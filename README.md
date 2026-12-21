@@ -9,7 +9,7 @@ be told. hone does that work offline, the way sleep does for people:
 ```
 capture ─► consolidate into lessons ─► retrieve per task ─► record outcome
    ▲                                                              │
-   └──── retire / demote ◄──── promote to skill, hook, test ◄─────┘
+   └──── retire / demote ◄──── promote to rule, skill, note ◄─────┘
 ```
 
 - **Consolidate.** Many observations (a bug and the rule that prevents it, feedback from a reviewer, a decision)
@@ -28,8 +28,8 @@ outside call is to an LLM during consolidation, through the `claude` CLI you alr
 |---|---|
 | **Milestone 1** (done) | import, consolidation, retrieval, stats, optional local meaning-match, a scheduled runner that respects your plan's usage limits, a quality check on every chunk |
 | **Milestone 2** (done) | outcome tracking: a prompt hook shows matching lessons and logs each one; once the session is over, a model call judges whether it was followed or the mistake happened again |
-| Milestone 3 | promotion: a lesson that keeps being needed becomes a skill, a hook or a test, after replay over past sessions and human approval; then it stops costing context |
-| Milestone 4 | forgetting: retire lessons that are never relevant, cap the active set |
+| **Milestone 3** (done) | promotion: a lesson that keeps being needed becomes a rule, a skill or a standing note, after replay over past sessions and your yes; then it stops costing context |
+| **Milestone 4** (done) | forgetting: retire lessons that are never relevant, cap the active set, propose retiring rules that never fire |
 | Milestone 5 | any agent: an MCP server and static exports (AGENTS.md, Cursor rules), and capture from other agents' transcripts |
 
 ## Install
@@ -74,6 +74,10 @@ hone lessons --task "fix flaky upload test" --paths api/upload.py --budget 800
 hone show L12                           # a lesson, the observations behind it, and its history
 hone stats                              # counts, compression, repeat rate by month, spend
 hone outcomes                           # judge lessons shown in sessions quiet for 30+ minutes (calls an LLM)
+hone review                             # draft promotion proposals now (calls an LLM; the runner does it daily)
+hone promote list                       # proposals, installed forms, and what was rejected or retired
+hone promote show P4                    # one proposal: its lesson, payload and replay counts
+hone promote approve P4                 # install it; `reject P4` says no for good; `retire P4` uninstalls
 hone validate outcomes --n 100          # may Haiku judge outcomes? compares it with Sonnet on the same 100 uses
 hone run                                # one scheduled tick (what launchd runs)
 hone status                             # pending work, schedule, halt state, recent runs with usage used
@@ -104,6 +108,8 @@ learning costs. Usage is shared with your own work, so the same window holds bot
 | `chunk_calls` / `check_every_calls` / `batch_size` | 50 / 5 / 8 | |
 | `audit_max_wrong` | 0.10 | |
 | `consolidate_model` / `audit_model` / `outcome_model` | `sonnet` | judgment stays on the stronger model; `hone validate outcomes` may switch `outcome_model` to Haiku |
+| `promote_model` / `review_cap` | `sonnet` / 3 | drafts promotions; at most this many wait for your answer at once |
+| `max_active_lessons` | 4000 | above it, forgetting retires the weakest |
 | `import_recall`, `recall_db`, `recall_kinds` | on, `~/.claude-tools/recall/recall.db`, `gotcha,feedback` | |
 
 When nothing is left to consolidate or merge, the same gates apply to judging outcomes (below), at most `check_every_calls`
@@ -194,13 +200,62 @@ shows how often each lesson was shown and what came of it.
 the machine is the judging call itself, which sends the excerpt above and the lesson text to the LLM you configured,
 under your own login, as consolidation does.
 
+## Promotion (Milestone 3)
+
+A lesson that keeps being needed should stop costing context on every prompt. Counters pick the candidates, never a
+model: an active lesson confirmed 3 or more times, or violated twice after being shown, or followed 5 times and never
+violated. A lesson is proposed once; whatever you answer, it is not asked about again.
+
+At 12:00 local the scheduled tick (the same 15-minute job, whatever `hours` says, so there is no second job, lock or
+gate to keep in step) makes one Sonnet call per candidate, at most `review_cap` waiting for your answer at a time. If
+plan usage is over the thresholds then, the review is recorded as due and runs on the first tick where usage allows.
+The model picks one form and drafts it as data, never code:
+
+| form | payload | installed as |
+|---|---|---|
+| `rule` | `{"tool", "field", "regex", "message"}` | a row read by `hone hook tool` (PreToolUse): when a call's field matches, the message is added for the agent next to the tool's result. It never blocks, asks or allows anything. |
+| `skill` | `{"name", "description", "body"}` | `~/.claude/skills/hone-<slug>/SKILL.md`, with a marker file; hone never writes into or removes a directory it did not write |
+| `note` | `{"text"}` | one sentence `hone hook session` (SessionStart) shows at the start of every session; all notes together stay under about 300 tokens |
+
+The code validates every draft (known tool and field, the regex compiles, no nested quantifiers, sane lengths). A
+rule is replayed over your past transcripts (`~/.claude/projects/*/*.jsonl`, each call counted once): it is dropped if
+it matches more than 1% of that tool's calls, or none of the lesson's source sessions that are still on disk. Only the
+counts are kept. Proposals go to `~/.hone/reviews/<date>.md`, and the prompt hook gives the agent one line per session,
+so it can ask you in one short message at a natural pause and record your answers with `hone promote approve|reject`.
+Nothing is installed without that yes. Approving sets the lesson to `promoted`, so it is no longer injected as text;
+`hone promote retire` uninstalls it and makes the lesson active again.
+
+Wiring the two hooks (both fail open, take about 40 ms, and print nothing when there is nothing to say), beside
+`UserPromptSubmit` in `~/.claude/settings.json`:
+
+```json
+"PreToolUse": [
+  {"matcher": "Bash|Edit|MultiEdit|Write|Read|NotebookEdit|Glob|Grep|WebFetch",
+   "hooks": [{"type": "command", "command": "$HOME/.local/bin/hone hook tool 2>/dev/null || true", "timeout": 5}]}
+],
+"SessionStart": [
+  {"matcher": "startup|clear|compact",
+   "hooks": [{"type": "command", "command": "$HOME/.local/bin/hone hook session 2>/dev/null || true", "timeout": 10}]}
+]
+```
+
+## Forgetting (Milestone 4)
+
+Once a day, after all other work and inside the same hours and usage gates (no model call), the runner retires active
+lessons that have been in hone for 90 days (hone's own creation time, not the source's date, so a backfill is not
+retired at once), were taught by a single observation, and were neither followed nor violated in those 90 days. Above
+`max_active_lessons` it retires the weakest, by proof count, then last shown, then last seen. Retired lessons stay in
+the store and in `hone show`; they are never shown to the agent. An installed rule that has not matched a tool call in
+90 days is only proposed for retirement, in the same one line: `approve` retires it, `reject` keeps it for another 90
+days. Each pass is logged in `runs` and `~/.hone/logs/run.log`; `hone stats` counts lessons and promotions by status.
+
 ## Security
 
 Observations come from transcripts, and transcripts contain text nobody vetted: web pages, pasted content, tool
 output. hone treats it as data. The consolidation prompt says so, the model can only answer with effects on lesson
-ids it was shown, and nothing hone produces is executed. The coming promotion step (lessons into hooks or skills)
-will always require a human to approve each change, because a lesson planted in a transcript must never become code
-that runs on every session.
+ids it was shown, and nothing hone produces is executed. Promotion keeps to that: a draft is data checked by code (a
+rule is a regex and a message, never a command), and each one needs your explicit yes, because a lesson planted in a
+transcript must never become something that runs on every session.
 
 ## Credits
 

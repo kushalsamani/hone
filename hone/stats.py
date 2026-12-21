@@ -53,6 +53,9 @@ def report(con):
             out.append('  %s  %4d  %4d  %5d  %7.0f  %11s  %8s  %10.2f' % (
                 r['d'], r['runs'], r['obs'] or 0, r['calls'] or 0, r['mins'] or 0, r['sess'] if r['sess'] is not None
                 else '?', r['wk'] if r['wk'] is not None else '?', r['cost'] or 0))
+    promos = q('SELECT form, status, COUNT(*) n FROM promotions GROUP BY 1, 2 ORDER BY 1, 2')
+    if promos:
+        out.append('promotions: ' + ', '.join('%s %s %d' % (r['form'], r['status'], r['n']) for r in promos))
     calls, cost = con.execute("SELECT COALESCE(SUM(llm_calls), 0), COALESCE(SUM(cost_usd), 0) FROM runs").fetchone()
-    out.append('LLM spend (consolidation, audits, outcomes): %d calls, $%.2f reported' % (calls, cost))
+    out.append('LLM spend (consolidation, audits, outcomes, reviews): %d calls, $%.2f reported' % (calls, cost))
     return '\n'.join(out)

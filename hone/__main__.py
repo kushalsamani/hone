@@ -10,6 +10,9 @@
   hone run                 one scheduled tick (see runner.py); hone status; hone resume (clear a quality halt)
   hone embed               embed every lesson that has no vector yet
   hone hook prompt         Claude Code UserPromptSubmit hook: show matching lessons, log them (never fails a prompt)
+  hone hook tool|session   PreToolUse / SessionStart hooks: installed rules' messages / standing notes (fail-open)
+  hone review              draft promotion proposals for lessons that keep being needed (calls an LLM)
+  hone promote list|show|approve|reject|retire [P4]     what waits for a yes, and the answers
   hone outcomes [--model M] [--max-calls N]     judge whether lessons shown in finished sessions helped
   hone validate outcomes [--n 100]              may Haiku judge outcomes? compares it with Sonnet on the same uses
 """
@@ -18,7 +21,7 @@ import json
 import os
 import sys
 
-from . import consolidate, dedup, embed, hook, llm, outcomes, retrieve, runner, sources, stats, store
+from . import consolidate, dedup, embed, hook, llm, outcomes, promote, retrieve, runner, sources, stats, store
 
 DEFAULT_RECALL_DB = '~/.claude-tools/recall/recall.db'
 
@@ -103,6 +106,32 @@ def cmd_validate(a, con):
           % (100 * outcomes.AGREEMENT, outcomes.MIN_ITEMS))
 
 
+def cmd_review(a, con):
+    cfg = runner.config()
+    s = promote.review(con, llm.backend(cfg['promote_model']), cfg['review_cap'])
+    print('%s: %d proposed, %d dropped, %d LLM calls, $%.2f reported. %s'
+          % (s['status'], s['proposed'], s['dropped'], s['llm_calls'], s['cost_usd'], s['note']))
+
+
+def cmd_promote(a, con):
+    if a.action == 'list':
+        for p in con.execute('SELECT p.*, l.text lesson FROM promotions p JOIN lessons l ON l.id = p.lesson_id '
+                             'ORDER BY p.id'):
+            print('%-16s L%-5d %s' % (p['status'], p['lesson_id'], promote.describe(p)))
+        return
+    if not a.ref:
+        sys.exit('hone promote %s needs a P<id>' % a.action)
+    if a.action == 'show':
+        p = promote.get(con, a.ref)
+        print('%s  %s  lesson L%d: %s' % (promote.describe(p), p['status'], p['lesson_id'], p['lesson']))
+        print(json.dumps(json.loads(p['payload']), indent=2))
+        for k in ('replay', 'reason', 'installed_path', 'last_matched'):
+            if p[k]:
+                print('%s: %s' % (k, p[k]))
+        return
+    print({'approve': promote.approve, 'reject': promote.reject, 'retire': promote.retire}[a.action](con, a.ref))
+
+
 def cmd_status(a, con):
     cfg = runner.config()
     halt = runner.halt_path()
@@ -168,7 +197,11 @@ def main(argv=None):
     s = sub.add_parser('rollback', help='undo everything consolidation wrote since a run started (back up first)')
     s.add_argument('run', type=int)
     s = sub.add_parser('hook', help='Claude Code hook entry point (see README)')
-    s.add_argument('event', choices=['prompt'])
+    s.add_argument('event', choices=['prompt', 'tool', 'session'])
+    sub.add_parser('review', help='draft promotion proposals now (calls an LLM; the runner does this daily)')
+    s = sub.add_parser('promote', help='promotions: list, show, and record the user\'s answers')
+    s.add_argument('action', choices=['list', 'show', 'approve', 'reject', 'retire'])
+    s.add_argument('ref', nargs='?')
     s = sub.add_parser('outcomes', help='judge whether lessons shown in finished sessions helped (calls an LLM)')
     s.add_argument('--model')
     s.add_argument('--max-calls', type=int)
@@ -184,7 +217,7 @@ def main(argv=None):
         print(runner.main())
         return
     if a.cmd == 'hook':                # fail-open; opens the store only if it exists
-        hook.main()
+        hook.main(event=a.event)
         return
     con = store.connect()
     try:
@@ -204,7 +237,7 @@ def main(argv=None):
         else:
             {'import': cmd_import, 'add': cmd_add, 'consolidate': cmd_consolidate, 'lessons': cmd_lessons,
              'show': cmd_show, 'status': cmd_status, 'resume': cmd_resume, 'outcomes': cmd_outcomes,
-             'validate': cmd_validate}[a.cmd](a, con)
+             'validate': cmd_validate, 'review': cmd_review, 'promote': cmd_promote}[a.cmd](a, con)
     except (llm.LLMError, FileNotFoundError, ValueError) as e:
         sys.exit('hone: %s' % e)
     finally:
