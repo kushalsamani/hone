@@ -1,0 +1,26 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.10', '3.13']
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: tests
+        run: python -W error::ResourceWarning -m unittest discover -s tests -v
+      - name: commit identities are GitHub noreply addresses
+        run: |
+          bad=$(git log --format='%ae%n%ce' | grep -v -e '@users.noreply.github.com$' -e '^noreply@github.com$' | sort -u)
+          if [ -n "$bad" ]; then echo "commit identity is not a GitHub noreply address"; exit 1; fi
+      - name: no co-author trailers
+        run: |
+          if git log --format='%B' | grep -qi '^co-authored-by:'; then echo "co-author trailer found"; exit 1; fi

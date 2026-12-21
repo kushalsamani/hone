@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run hone from a checkout without installing it. Symlink this file onto your PATH.
+here=$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/.." && pwd)
+PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec python3 -m hone "$@"

@@ -1,0 +1,125 @@
+"""hone: make a coding agent better over time.
+
+  hone import recall [--db PATH] [--kinds gotcha,feedback] [--since DATE]
+  hone import jsonl FILE [--source NAME]
+  hone add TEXT [--kind K] [--scope S] [--paths P]
+  hone consolidate [--limit N] [--batch N] [--max-calls N] [--model M] [--dry-run]
+  hone lessons [--task TEXT] [--paths P ...] [--scope S] [--budget TOKENS] [--json]
+  hone show L12
+  hone stats
+"""
+import argparse
+import json
+import os
+import sys
+
+from . import consolidate, llm, retrieve, sources, stats, store
+
+DEFAULT_RECALL_DB = '~/.claude-tools/recall/recall.db'
+
+
+def cmd_import(a, con):
+    if a.what == 'recall':
+        db = os.path.expanduser(a.db or os.environ.get('HONE_RECALL_DB', DEFAULT_RECALL_DB))
+        kinds = [k.strip() for k in a.kinds.split(',') if k.strip()]
+        counts = sources.import_recall(con, db, kinds, a.since)
+        print('imported from recall: ' + ', '.join('%s %d new' % kv for kv in counts.items()))
+    else:
+        if not a.file:
+            sys.exit('hone import jsonl needs a FILE')
+        print('imported %d new from %s' % (sources.import_jsonl(con, a.file, a.source or 'jsonl'), a.file))
+
+
+def cmd_add(a, con):
+    print('added', sources.add_manual(con, a.text, a.kind, a.scope, a.paths))
+
+
+def cmd_consolidate(a, con):
+    backend = llm.backend(a.model)
+    s = consolidate.run(con, backend, limit=a.limit, batch_size=a.batch, max_calls=a.max_calls, dry_run=a.dry_run)
+    legend = {'+': 'new', '=': 'repeats', '~': 'changed', 'x': 'ended', '.': 'linked', '-': 'skipped',
+              '?': 'left pending', '!': 'ignored'}
+    print('\n%s%s: %d observations, %d LLM calls, $%.2f reported. %s'
+          % ('DRY RUN (nothing written) ' if a.dry_run else '', s['status'], s['observations'], s['llm_calls'],
+             s['cost_usd'], ', '.join('%s %d' % (legend[k], v) for k, v in sorted(s['actions'].items()))))
+    if s['note']:
+        print('note:', s['note'])
+    if s['status'] in ('failed', 'limited'):
+        sys.exit(1)
+
+
+def cmd_lessons(a, con):
+    rows = retrieve.lessons_for(con, a.task or '', a.paths or (), a.scope, a.budget)
+    if a.json:
+        print(json.dumps([{k: r[k] for k in r.keys()} for r in rows], indent=1))
+    else:
+        print(retrieve.render(rows) or 'no lessons yet')
+
+
+def cmd_show(a, con):
+    lid = store.parse_lesson_ref(a.ref)
+    l = store.get_lesson(con, lid)
+    if not l:
+        sys.exit('no lesson L%d' % lid)
+    print('L%d  %s  %s  confirmed %dx  %s..%s%s' % (l['id'], l['kind'], l['status'], l['proof_count'],
+                                                   store.day(l['first_seen']), store.day(l['last_seen']),
+                                                   '  scope: %s' % l['scope'] if l['scope'] else ''))
+    print(l['text'])
+    print('\nsources:')
+    for r in con.execute('SELECT s.effect, o.source, o.source_ref, o.ts, o.text FROM lesson_sources s JOIN observations o '
+                         'ON o.id = s.observation_id WHERE s.lesson_id = ? ORDER BY o.ts', (lid,)):
+        print('  %-8s %s:%s %s  %s' % (r['effect'], r['source'], r['source_ref'], store.day(r['ts']), r['text'][:120]))
+    hist = con.execute('SELECT * FROM lesson_history WHERE lesson_id = ? AND effect != ? ORDER BY id',
+                       (lid, 'created')).fetchall()
+    if hist:
+        print('\nhistory:')
+        for h in hist:
+            print('  %s %s: %s' % (store.day(h['ts']), h['effect'], h['old_text'] or ''))
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='hone', description='Make a coding agent better over time.')
+    sub = p.add_subparsers(dest='cmd', required=True)
+    s = sub.add_parser('import', help='bring observations in from a source')
+    s.add_argument('what', choices=['recall', 'jsonl'])
+    s.add_argument('file', nargs='?')
+    s.add_argument('--db')
+    s.add_argument('--kinds', default='gotcha,feedback')
+    s.add_argument('--since')
+    s.add_argument('--source')
+    s = sub.add_parser('add', help='record one observation by hand')
+    s.add_argument('text')
+    s.add_argument('--kind', default='note')
+    s.add_argument('--scope')
+    s.add_argument('--paths')
+    s = sub.add_parser('consolidate', help='turn pending observations into lessons (calls an LLM)')
+    s.add_argument('--limit', type=int, default=100)
+    s.add_argument('--batch', type=int, default=8)
+    s.add_argument('--max-calls', type=int)
+    s.add_argument('--model')
+    s.add_argument('--dry-run', action='store_true')
+    s = sub.add_parser('lessons', help='the lessons worth showing an agent for a task')
+    s.add_argument('--task')
+    s.add_argument('--paths', nargs='*')
+    s.add_argument('--scope')
+    s.add_argument('--budget', type=int, default=1000)
+    s.add_argument('--json', action='store_true')
+    s = sub.add_parser('show', help='one lesson with its sources and history')
+    s.add_argument('ref')
+    sub.add_parser('stats', help='baseline and learning-curve numbers')
+    a = p.parse_args(argv)
+    con = store.connect()
+    try:
+        if a.cmd == 'stats':
+            print(stats.report(con))
+        else:
+            {'import': cmd_import, 'add': cmd_add, 'consolidate': cmd_consolidate, 'lessons': cmd_lessons,
+             'show': cmd_show}[a.cmd](a, con)
+    except (llm.LLMError, FileNotFoundError, ValueError) as e:
+        sys.exit('hone: %s' % e)
+    finally:
+        con.close()
+
+
+if __name__ == '__main__':
+    main()

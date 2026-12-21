@@ -1,0 +1,34 @@
+"""Baseline and learning-curve numbers. The one to watch is the repeat rate: of the mistakes recorded each month,
+how many were already known lessons. If the agent is learning, it falls."""
+
+
+def report(con):
+    q = lambda sql, *a: con.execute(sql, a).fetchall()
+    one = lambda sql, *a: con.execute(sql, a).fetchone()[0]
+    out = []
+    total = one('SELECT COUNT(*) FROM observations')
+    pend = one('SELECT COUNT(*) FROM observations WHERE consolidated_at IS NULL')
+    out.append('observations: %d (%d pending consolidation)' % (total, pend))
+    for r in q('SELECT source, kind, COUNT(*) n FROM observations GROUP BY 1, 2 ORDER BY 3 DESC'):
+        out.append('  %-10s %-10s %6d' % (r['source'], r['kind'], r['n']))
+    out.append('lessons: ' + ', '.join('%s %d' % (r['status'], r['n'])
+                                       for r in q('SELECT status, COUNT(*) n FROM lessons GROUP BY 1 ORDER BY 2 DESC'))
+               or 'lessons: none yet')
+    done = total - pend
+    made = one("SELECT COUNT(*) FROM lesson_sources WHERE effect = 'created'")
+    if done:
+        out.append('compression: %d consolidated observations -> %d lessons created (%.1fx)'
+                   % (done, made, done / made if made else 0))
+    out.append('proof: ' + ', '.join('%s %d' % (r['b'], r['n']) for r in q(
+        "SELECT CASE WHEN proof_count >= 5 THEN '5+' ELSE CAST(proof_count AS TEXT) END b, COUNT(*) n "
+        "FROM lessons WHERE status = 'active' GROUP BY 1 ORDER BY 1")))
+    rows = q("SELECT substr(o.ts, 1, 7) m, COUNT(*) n, SUM(EXISTS (SELECT 1 FROM lesson_sources s WHERE "
+             "s.observation_id = o.id AND s.effect IN ('repeats', 'changes', 'linked'))) rep "
+             "FROM observations o WHERE o.kind = 'gotcha' AND o.consolidated_at IS NOT NULL GROUP BY 1 ORDER BY 1")
+    if rows:
+        out.append('repeat rate (gotchas that matched an existing lesson), by month:')
+        for r in rows:
+            out.append('  %s  %4d gotchas  %4d repeats  %5.1f%%' % (r['m'], r['n'], r['rep'], 100.0 * r['rep'] / r['n']))
+    calls, cost = con.execute("SELECT COALESCE(SUM(llm_calls), 0), COALESCE(SUM(cost_usd), 0) FROM runs").fetchone()
+    out.append('consolidation spend: %d LLM calls, $%.2f reported' % (calls, cost))
+    return '\n'.join(out)

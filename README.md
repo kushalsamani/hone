@@ -1,0 +1,107 @@
+# hone
+
+Make a coding agent better over time.
+
+Agents do not learn between sessions: the model is the same on day 300 as on day 1. What can change is what the
+agent is shown, and how much of what it once had to be told has been turned into something it no longer needs to
+be told. hone does that work offline, the way sleep does for people:
+
+```
+capture ─► consolidate into lessons ─► retrieve per task ─► record outcome
+   ▲                                                              │
+   └──── retire / demote ◄──── promote to skill, hook, test ◄─────┘
+```
+
+- **Consolidate.** Many observations (a bug and the rule that prevents it, feedback from a reviewer, a decision)
+  become one lesson. A lesson that is seen again is confirmed, one that is contradicted is rewritten with its old
+  text kept as history, one that no longer applies is ended. Context per task should shrink over time, not grow.
+- **Retrieve.** Only the few lessons that matter for this task, within a token budget.
+- **Measure.** The number to watch is the repeat rate: of the mistakes recorded each month, how many were already
+  known lessons. If the agent is learning, it falls.
+
+Standard-library Python and one SQLite file. No server, no packages, no network calls of its own. The only
+outside call is to an LLM during consolidation, through the `claude` CLI you already have (or any command you name).
+
+## Status
+
+| | |
+|---|---|
+| **Milestone 1** (this) | import, consolidation, retrieval, stats |
+| Milestone 2 | outcome tracking: log every lesson shown to an agent, and whether it was followed or the mistake happened again |
+| Milestone 3 | promotion: a lesson that keeps being needed becomes a skill, a hook or a test, after replay over past sessions and human approval; then it stops costing context |
+| Milestone 4 | forgetting: retire lessons that are never relevant, cap the active set |
+| Milestone 5 | any agent: an MCP server and static exports (AGENTS.md, Cursor rules), and capture from other agents' transcripts |
+
+## Install
+
+```bash
+git clone https://github.com/kushalsamani/hone.git ~/Projects/hone
+ln -s ~/Projects/hone/bin/hone ~/.local/bin/hone      # any directory on your PATH
+hone stats
+```
+
+Python 3.10 or newer with SQLite FTS5 (standard in python.org, Homebrew and most Linux builds). Data lives in
+`~/.hone/hone.db`; set `HONE_HOME` to put it elsewhere, for example one store per account.
+
+## Use
+
+```bash
+hone import recall                      # from a recall store (gotchas and feedback by default)
+hone import jsonl lessons.jsonl         # {"ref", "text", "kind"?, "detail"?, "scope"?, "paths"?, "ts"?} per line
+hone add "Never force push the release branch" --kind preference
+
+hone consolidate --limit 16             # try it small first; prints every change it makes
+hone consolidate --dry-run              # calls the LLM, writes nothing
+hone consolidate --max-calls 50         # cap the spend of one run
+
+hone lessons --task "fix flaky upload test" --paths api/upload.py --budget 800
+hone show L12                           # a lesson, the observations behind it, and its history
+hone stats                              # counts, compression, repeat rate by month, spend
+```
+
+Consolidation goes oldest first, eight observations per LLM call, each batch in its own transaction. An
+interrupted run keeps what it finished; when the account's usage limit is reached it stops cleanly and the next
+run resumes.
+
+### Backends
+
+| `HONE_LLM` | |
+|---|---|
+| `claude` (default) | `claude -p --safe-mode --tools ""`: no CLAUDE.md, hooks, skills or tools load, so the call pays only for its own prompt. Model from `--model` or `HONE_MODEL` (default `sonnet`). |
+| `cmd` | Any command that reads the prompt on stdin and prints the reply: `HONE_LLM_CMD="..."`. |
+
+## How consolidation decides
+
+For each observation, hone finds up to five active lessons by BM25 and asks the model what the observation does to
+each: `repeats`, `changes` (with the new wording), `ends`, or nothing; or whether it teaches a new lesson, the same
+lesson as an earlier observation in the batch, or nothing reusable. The code then applies it, with three rules the
+model cannot override:
+
+1. A lesson id the model was not shown for that observation is ignored.
+2. An observation older than a lesson's last confirmation cannot rewrite or end it; it is only linked.
+3. An observation the model did not answer stays pending and is retried next run.
+
+`proof_count` is the number of observations that created, confirmed or changed a lesson.
+
+## Retrieval
+
+Two ranked lists, a BM25 match on the task and paths and the best-supported lessons in the current scope, fused by
+reciprocal rank (k = 60), then nudged by recency (linear over a year, floor 0.1) and proof count, then filled to the
+token budget. Ended lessons are never shown, but `hone show` keeps them.
+
+## Security
+
+Observations come from transcripts, and transcripts contain text nobody vetted: web pages, pasted content, tool
+output. hone treats it as data. The consolidation prompt says so, the model can only answer with effects on lesson
+ids it was shown, and nothing hone produces is executed. The coming promotion step (lessons into hooks or skills)
+will always require a human to approve each change, because a lesson planted in a transcript must never become code
+that runs on every session.
+
+## Credits
+
+The consolidation effects, the fusion constant and the boosts are adapted from
+[Hindsight](https://github.com/hindsightai/hindsight) (MIT), read at commit `e06ec76`.
+
+## Licence
+
+MIT

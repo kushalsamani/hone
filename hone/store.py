@@ -1,0 +1,150 @@
+"""SQLite store. Observations come in from sources; lessons are what consolidation makes of them.
+
+Standard library only. One file on disk, by default ~/.hone/hone.db (override with HONE_HOME).
+"""
+import os
+import re
+import sqlite3
+from datetime import datetime, timezone
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+
+-- What sources reported: one row per gotcha, piece of feedback, decision or note.
+CREATE TABLE IF NOT EXISTS observations (
+  id INTEGER PRIMARY KEY,
+  source TEXT NOT NULL,
+  source_ref TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  detail TEXT,
+  scope TEXT,
+  paths TEXT,
+  ts TEXT NOT NULL,
+  imported_at TEXT NOT NULL,
+  consolidated_at TEXT,
+  UNIQUE (source, source_ref)
+);
+CREATE INDEX IF NOT EXISTS observations_pending ON observations(consolidated_at, ts);
+
+-- What was learned: merged, deduplicated and kept current by consolidation.
+CREATE TABLE IF NOT EXISTS lessons (
+  id INTEGER PRIMARY KEY,
+  text TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  scope TEXT,
+  paths TEXT,
+  status TEXT NOT NULL DEFAULT 'active',      -- active | ended
+  proof_count INTEGER NOT NULL DEFAULT 1,     -- observations that taught or confirmed it
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  valid_to TEXT,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS lesson_sources (
+  lesson_id INTEGER NOT NULL REFERENCES lessons(id),
+  observation_id INTEGER NOT NULL REFERENCES observations(id),
+  effect TEXT NOT NULL,                       -- created | repeats | changes | ends | linked
+  ts TEXT NOT NULL,
+  PRIMARY KEY (lesson_id, observation_id)
+);
+CREATE TABLE IF NOT EXISTS lesson_history (
+  id INTEGER PRIMARY KEY,
+  lesson_id INTEGER NOT NULL REFERENCES lessons(id),
+  effect TEXT NOT NULL,
+  old_text TEXT,
+  new_text TEXT,
+  observation_id INTEGER,
+  ts TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS runs (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  observations INTEGER DEFAULT 0,
+  llm_calls INTEGER DEFAULT 0,
+  cost_usd REAL DEFAULT 0,
+  status TEXT,
+  note TEXT
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS lessons_fts USING fts5(
+  text, scope, paths, content='lessons', content_rowid='id', tokenize='porter unicode61');
+CREATE TRIGGER IF NOT EXISTS lessons_ai AFTER INSERT ON lessons BEGIN
+  INSERT INTO lessons_fts(rowid, text, scope, paths) VALUES (new.id, new.text, new.scope, new.paths);
+END;
+CREATE TRIGGER IF NOT EXISTS lessons_ad AFTER DELETE ON lessons BEGIN
+  INSERT INTO lessons_fts(lessons_fts, rowid, text, scope, paths)
+    VALUES ('delete', old.id, old.text, old.scope, old.paths);
+END;
+CREATE TRIGGER IF NOT EXISTS lessons_au AFTER UPDATE OF text, scope, paths ON lessons BEGIN
+  INSERT INTO lessons_fts(lessons_fts, rowid, text, scope, paths)
+    VALUES ('delete', old.id, old.text, old.scope, old.paths);
+  INSERT INTO lessons_fts(rowid, text, scope, paths) VALUES (new.id, new.text, new.scope, new.paths);
+END;
+"""
+
+STOPWORDS = frozenset("""
+a about above after again all also an and any are as at be because been before being below between both but by
+can could did do does doing done down during each else ever every few for from further had has have having here
+how if in into is it its just may might more most must never no nor not now of off on once only or other our out
+over own same should so some such than that the their them then there these they this those through to too under
+until up use used using very was we were what when where which while who why will with without would you your
+""".split())
+
+WORD = re.compile(r"[A-Za-z0-9_]{3,}")
+
+
+def home():
+    return os.environ.get('HONE_HOME') or os.path.expanduser('~/.hone')
+
+
+def db_path():
+    return os.path.join(home(), 'hone.db')
+
+
+def connect(path=None):
+    """Open (and if needed create) the store. Transactions are managed explicitly by callers."""
+    path = path or db_path()
+    if path != ':memory:':
+        os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    con = sqlite3.connect(path, timeout=10, isolation_level=None)
+    con.row_factory = sqlite3.Row
+    con.execute('PRAGMA journal_mode=WAL')
+    con.execute('PRAGMA foreign_keys=ON')
+    con.executescript(SCHEMA)
+    return con
+
+
+def now():
+    return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def day(ts):
+    """First ten characters of any ISO-ish timestamp, or '' when there is none."""
+    return (ts or '')[:10]
+
+
+def fts_query(text, limit=16):
+    """Turn free text into an FTS5 OR-query of up to `limit` distinct content words, each quoted."""
+    seen, terms = set(), []
+    for w in WORD.findall(text or ''):
+        w = w.lower()
+        if w in STOPWORDS or w in seen:
+            continue
+        seen.add(w)
+        terms.append('"%s"' % w.replace('"', '""'))
+        if len(terms) >= limit:
+            break
+    return ' OR '.join(terms)
+
+
+def get_lesson(con, lesson_id):
+    return con.execute('SELECT * FROM lessons WHERE id=?', (lesson_id,)).fetchone()
+
+
+def parse_lesson_ref(ref):
+    """'L12' or '12' -> 12."""
+    m = re.fullmatch(r'[Ll]?(\d+)', str(ref).strip())
+    if not m:
+        raise ValueError('not a lesson reference: %r' % ref)
+    return int(m.group(1))
