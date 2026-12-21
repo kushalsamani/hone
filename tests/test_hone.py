@@ -9,7 +9,7 @@ from datetime import date
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ['HONE_EMBED'] = '0'   # tests never load the real model; EmbedTest injects a fake
 
-from hone import audit, consolidate, embed, retrieve, runner, sources, stats, store  # noqa: E402
+from hone import audit, consolidate, dedup, embed, retrieve, runner, sources, stats, store  # noqa: E402
 from datetime import datetime  # noqa: E402
 from hone.llm import LimitReached, extract_json  # noqa: E402
 
@@ -339,6 +339,29 @@ class EmbedTest(unittest.TestCase):
 
     def tearDown(self):
         embed._encoder = None
+
+    def test_dedup_merges_same_and_remembers_different(self):
+        con = fresh()
+        for i, t in enumerate(['pin node version', 'pin the node version', 'lock docker release']):
+            obs(con, 'B%d' % i, t, '2026-01-0%d' % (i + 1))
+        consolidate.run(con, Scripted([{'fact': n, 'new_lesson': t} for n, t in enumerate(
+            ['Pin the node version', 'Pin node version always', 'Lock the docker release'], 1)]), log=quiet)
+        found = dedup.pairs(con, min_sim=0.9)
+        self.assertEqual([(a, b) for s, a, b in found], [(1, 2)])
+        start = store.now()
+        llm = lambda p: (json.dumps({'pairs': [{'pair': 1, 'same': True, 'merged': 'Always pin the node version'}]}), 0)
+        s = dedup.run(con, llm, min_sim=0.9, log=quiet)
+        self.assertEqual(s['merged'], 1)
+        self.assertEqual(store.get_lesson(con, 1)['text'], 'Always pin the node version')
+        self.assertEqual(store.get_lesson(con, 1)['proof_count'], 2)
+        self.assertEqual(store.get_lesson(con, 2)['status'], 'merged')
+        self.assertEqual(dedup.pairs(con, min_sim=0.9), [], 'a judged pair is never asked again')
+        items = audit.collect(con, start)
+        self.assertEqual(items[0]['kind'], 'merged')
+        self.assertIn('B: Pin node version always', items[0]['source'])
+        consolidate.rollback_since(con, start)
+        self.assertEqual(store.get_lesson(con, 2)['status'], 'active')
+        self.assertEqual(store.get_lesson(con, 1)['text'], 'Pin the node version')
 
     def test_meaning_match_finds_reworded_lesson(self):
         con = fresh()

@@ -34,7 +34,7 @@ CREATE TABLE IF NOT EXISTS lessons (
   kind TEXT NOT NULL,
   scope TEXT,
   paths TEXT,
-  status TEXT NOT NULL DEFAULT 'active',      -- active | ended
+  status TEXT NOT NULL DEFAULT 'active',      -- active | ended | merged
   proof_count INTEGER NOT NULL DEFAULT 1,     -- observations that taught or confirmed it
   first_seen TEXT NOT NULL,
   last_seen TEXT NOT NULL,
@@ -71,6 +71,14 @@ CREATE TABLE IF NOT EXISTS lesson_vectors (
   lesson_id INTEGER PRIMARY KEY REFERENCES lessons(id),
   model TEXT NOT NULL,
   vec BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS dedup_checked (
+  a INTEGER NOT NULL,
+  b INTEGER NOT NULL,
+  sim REAL,
+  same INTEGER NOT NULL,
+  ts TEXT NOT NULL,
+  PRIMARY KEY (a, b)
 );
 CREATE TABLE IF NOT EXISTS audits (
   id INTEGER PRIMARY KEY,

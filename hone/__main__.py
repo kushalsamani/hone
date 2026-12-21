@@ -15,7 +15,7 @@ import json
 import os
 import sys
 
-from . import consolidate, embed, llm, retrieve, runner, sources, stats, store
+from . import consolidate, dedup, embed, llm, retrieve, runner, sources, stats, store
 
 DEFAULT_RECALL_DB = '~/.claude-tools/recall/recall.db'
 
@@ -138,6 +138,8 @@ def main(argv=None):
     sub.add_parser('status', help='pending work, halt state, schedule, recent runs')
     sub.add_parser('resume', help='clear a quality halt')
     sub.add_parser('embed', help='embed lessons that have no vector yet')
+    s = sub.add_parser('dedup', help='merge near-duplicate lessons (calls an LLM; needs embeddings)')
+    s.add_argument('--max-calls', type=int, default=5)
     s = sub.add_parser('rollback', help='undo everything consolidation wrote since a run started (back up first)')
     s.add_argument('run', type=int)
     a = p.parse_args(argv)
@@ -155,6 +157,8 @@ def main(argv=None):
             print('backup: %s' % backup)
             print(consolidate.rollback(con, a.run))
             embed.sync(con)
+        elif a.cmd == 'dedup':
+            print(dedup.run(con, llm.backend(runner.config()['consolidate_model']), max_calls=a.max_calls))
         elif a.cmd == 'embed':
             print('embedded %d lessons' % embed.sync(con) if embed.available() else 'embeddings not installed')
         else:

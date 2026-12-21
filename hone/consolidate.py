@@ -235,7 +235,7 @@ def rollback_since(con, since):
             "SELECT lesson_id FROM lesson_history WHERE effect = 'created' AND ts >= ?", (since,))]
         restore = {}
         for h in con.execute("SELECT lesson_id, old_text FROM lesson_history WHERE ts >= ? AND effect IN "
-                             "('changes', 'ends') ORDER BY id", (since,)):
+                             "('changes', 'ends', 'merged', 'merged_into') ORDER BY id", (since,)):
             if h['lesson_id'] not in created:
                 restore.setdefault(h['lesson_id'], h['old_text'])
         for lid, text in restore.items():
@@ -244,6 +244,7 @@ def rollback_since(con, since):
         con.execute('DELETE FROM lesson_sources WHERE ts >= ?', (since,))
         con.execute('DELETE FROM lesson_history WHERE ts >= ?', (since,))
         con.execute('DELETE FROM audits WHERE ts >= ?', (since,))
+        con.execute('DELETE FROM dedup_checked WHERE ts >= ?', (since,))
         for lid in created:
             con.execute('DELETE FROM lesson_vectors WHERE lesson_id = ?', (lid,))
             con.execute('DELETE FROM lessons WHERE id = ?', (lid,))

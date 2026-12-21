@@ -16,7 +16,7 @@ import shutil
 import subprocess
 from datetime import datetime
 
-from . import audit, consolidate, embed, llm, sources, store
+from . import audit, consolidate, dedup, embed, llm, sources, store
 
 DEFAULTS = {
     'hours': '17:00-23:59',            # local time; "" means any time
@@ -160,8 +160,7 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
             if any(got.values()):
                 log('imported from recall: %s' % got)
     embed.sync(con)
-    pending = len(consolidate.pending(con, 1))
-    if not pending:
+    if not consolidate.pending(con, 1) and not dedup.pairs(con, limit=1):
         return 'nothing pending'
     if not hours_ok(cfg, now_fn()):
         return 'outside hours'
@@ -183,8 +182,12 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
         chunk_start, chunk_calls = store.now(), 0
         while chunk_calls < cfg['chunk_calls']:
             step = min(cfg['check_every_calls'], cfg['chunk_calls'] - chunk_calls)
-            s = consolidate.run(con, consolidate_llm, limit=step * cfg['batch_size'], batch_size=cfg['batch_size'],
-                                max_calls=step, record=False, log=log)
+            if consolidate.pending(con, 1):
+                s = consolidate.run(con, consolidate_llm, limit=step * cfg['batch_size'],
+                                    batch_size=cfg['batch_size'], max_calls=step, record=False, log=log)
+            else:                      # backlog clear: merge near-duplicates, the only place lessons merge
+                s = dedup.run(con, consolidate_llm, max_calls=step, log=log)
+                s['observations'] = 0
             embed.sync(con)
             chunk_calls += s['llm_calls']
             calls += s['llm_calls']
@@ -193,7 +196,7 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
             if s['status'] in ('limited', 'failed'):
                 status = '%s: %s' % (s['status'], s['note'])
                 break
-            if not consolidate.pending(con, 1):
+            if not consolidate.pending(con, 1) and (s['llm_calls'] == 0 or not dedup.pairs(con, limit=1)):
                 status = 'done'
                 break
             if not hours_ok(cfg, now_fn()):
