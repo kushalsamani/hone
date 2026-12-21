@@ -156,7 +156,7 @@ def inside_git_repo(path):
         d = parent
 
 
-def connect(path=None):
+def connect(path=None, timeout=10):
     """Open (and if needed create) the store. Transactions are managed explicitly by callers.
     Refuses to keep the store inside a git repository: the data stays on this machine, never in a commit."""
     path = path or db_path()
@@ -164,7 +164,7 @@ def connect(path=None):
         if inside_git_repo(path):
             raise ValueError('refusing to keep the store inside a git repository: %s (set HONE_HOME elsewhere)' % path)
         os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
-    con = sqlite3.connect(path, timeout=10, isolation_level=None)
+    con = sqlite3.connect(path, timeout=timeout, isolation_level=None)
     con.row_factory = sqlite3.Row
     con.execute('PRAGMA journal_mode=WAL')
     con.execute('PRAGMA foreign_keys=ON')

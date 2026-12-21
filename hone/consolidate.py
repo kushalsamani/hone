@@ -184,25 +184,25 @@ def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=pr
         if max_calls is not None and stats['llm_calls'] >= max_calls:
             stats['status'], stats['note'] = 'stopped', 'max_calls reached'
             break
-        con.execute('BEGIN')
+        # No lock is held while the model thinks: the prompt hook writes to the same store and must never wait.
+        batch = gather(con, rows[start:start + batch_size])
+        stats['llm_calls'] += 1
         try:
-            batch = gather(con, rows[start:start + batch_size])
-            stats['llm_calls'] += 1
             text, cost = llm(build_prompt(batch))
             stats['cost_usd'] += cost or 0.0
             parsed = extract_json(text)
             if not isinstance(parsed, dict) or not isinstance(parsed.get('results'), list):
                 raise LLMError('reply was not {"results": [...]}: %r' % (text or '')[:200])
-            actions = apply_results(con, batch, parsed['results'])
-            embed.sync(con)        # new and rewritten lessons are findable by meaning in the very next batch
         except LimitReached as e:
-            con.execute('ROLLBACK')
             stats['status'], stats['note'] = 'limited', str(e)[:200]
             break
         except LLMError as e:
-            con.execute('ROLLBACK')
             stats['status'], stats['note'] = 'failed', str(e)[:200]
             break
+        con.execute('BEGIN IMMEDIATE')
+        try:
+            actions = apply_results(con, batch, parsed['results'])
+            embed.sync(con)        # new and rewritten lessons are findable by meaning in the very next batch
         except Exception:
             con.execute('ROLLBACK')
             raise

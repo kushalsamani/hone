@@ -73,9 +73,8 @@ def prompt_hook(stdin, stdout):
     data = json.load(stdin)
     session_id, prompt = data['session_id'], data.get('prompt') or ''
     budget = int(os.environ.get('HONE_INJECT_BUDGET', '250'))
-    con = store.connect()
+    con = store.connect(timeout=1)              # a busy store costs a prompt at most a second
     try:
-        con.execute('PRAGMA busy_timeout = 1000')     # a busy store costs a prompt at most a second
         notice = halt_notice(con, session_id)
         rows = pick(con, session_id, prompt, budget)
         con.executemany('INSERT INTO lesson_uses (ts, session_id, lesson_id, surface) VALUES (?, ?, ?, ?)',

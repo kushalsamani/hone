@@ -80,14 +80,21 @@ def run(con, llm, max_calls=None, min_sim=MIN_SIM, log=print):
         text_of = lambda i: con.execute('SELECT text FROM lessons WHERE id = ?', (i,)).fetchone()[0]
         prompt = PROMPT + '\n'.join('PAIR %d\nA: %s\nB: %s\n' % (n, text_of(a), text_of(b))
                                     for n, (s, a, b) in enumerate(batch, 1))
-        con.execute('BEGIN')
-        try:
-            stats['llm_calls'] += 1
+        stats['llm_calls'] += 1
+        try:                           # no lock held while the model thinks
             reply, cost = llm(prompt)
             stats['cost_usd'] += cost or 0.0
             parsed = extract_json(reply)
             if not isinstance(parsed, dict) or not isinstance(parsed.get('pairs'), list):
                 raise LLMError('reply was not {"pairs": [...]}: %r' % (reply or '')[:200])
+        except LimitReached as e:
+            stats['status'], stats['note'] = 'limited', str(e)[:200]
+            break
+        except LLMError as e:
+            stats['status'], stats['note'] = 'failed', str(e)[:200]
+            break
+        con.execute('BEGIN IMMEDIATE')
+        try:
             by_pair = {p.get('pair'): p for p in parsed['pairs'] if isinstance(p, dict)}
             for n, (s, a, b) in enumerate(batch, 1):
                 p = by_pair.get(n)
@@ -104,14 +111,6 @@ def run(con, llm, max_calls=None, min_sim=MIN_SIM, log=print):
                     log('M L%d <- L%d %.2f %s' % (a, b, s, merged[:140]))
             embed.sync(con)
             con.execute('COMMIT')
-        except LimitReached as e:
-            con.execute('ROLLBACK')
-            stats['status'], stats['note'] = 'limited', str(e)[:200]
-            break
-        except LLMError as e:
-            con.execute('ROLLBACK')
-            stats['status'], stats['note'] = 'failed', str(e)[:200]
-            break
         except Exception:
             con.execute('ROLLBACK')
             raise
