@@ -5,7 +5,7 @@ was where it went wrong. Here two lessons are compared side by side, only when t
 merge must keep every specific check from both. Each decision is remembered, so a pair is judged once.
 Needs local embeddings (hone/embed.py); without them the pass does nothing.
 """
-from . import embed
+from . import embed, outcomes
 from .llm import LLMError, LimitReached, extract_json
 from .store import now
 
@@ -58,6 +58,9 @@ def merge(con, keep, drop, text):
                 "VALUES (?, 'merged_into', ?, ?, ?)", (drop, d['text'], 'L%d' % keep, now()))
     con.execute('INSERT OR IGNORE INTO lesson_sources (lesson_id, observation_id, effect, ts) '
                 'SELECT ?, observation_id, effect, ? FROM lesson_sources WHERE lesson_id = ?', (keep, now(), drop))
+    for o in con.execute("SELECT o.* FROM lesson_sources s JOIN observations o ON o.id = s.observation_id WHERE "
+                         "s.lesson_id = ? AND s.effect IN ('created', 'repeats', 'changes')", (keep,)).fetchall():
+        outcomes.mark_violated(con, (keep, drop), o)   # now one lesson: a repeat of either half counts against both
     con.execute("UPDATE lessons SET status = 'merged', valid_to = ?, updated_at = ? WHERE id = ?", (now(), now(), drop))
     con.execute("UPDATE lessons SET proof_count = (SELECT COUNT(*) FROM lesson_sources WHERE lesson_id = ? AND "
                 "effect IN ('created', 'repeats', 'changes')) WHERE id = ?", (keep, keep))

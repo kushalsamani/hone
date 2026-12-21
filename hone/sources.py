@@ -1,6 +1,7 @@
 """Sources feed observations into the store. Import is idempotent: (source, source_ref) is unique.
 
-  recall   a recall knowledge store (gotchas, feedback, decisions), read-only
+  recall   a recall knowledge store (gotchas, feedback, decisions), read-only; keeps the Claude Code session each
+           came from, so a mistake recorded again in a session where its lesson was shown counts against that lesson
   jsonl    one JSON object per line: {"ref", "kind", "text", "detail"?, "scope"?, "paths"?, "ts"?}
   manual   `hone add`
 """
@@ -15,25 +16,25 @@ RECALL_QUERIES = {
     # prevention_rule is the lesson; symptom, root cause and fix are the context it came from
     'gotcha': ("BUG", "SELECT id, COALESCE(NULLIF(TRIM(prevention_rule), ''), title) AS text, "
                       "TRIM(COALESCE(symptom, '') || ' ' || COALESCE(root_cause, '') || ' ' || COALESCE(fix, '')) "
-                      "AS detail, NULL AS scope, paths, ts FROM gotchas"),
+                      "AS detail, NULL AS scope, paths, ts, src_session AS session FROM gotchas"),
     # check_rule is the lesson; the feedback itself is the context
     'feedback': ("FB", "SELECT id, COALESCE(NULLIF(TRIM(check_rule), ''), feedback) AS text, feedback AS detail, "
-                       "workstream AS scope, NULL AS paths, ts FROM feedback"),
-    'decision': ("DEC", "SELECT id, decision AS text, rationale AS detail, workstream AS scope, NULL AS paths, ts "
-                        "FROM decisions"),
+                       "workstream AS scope, NULL AS paths, ts, src_session AS session FROM feedback"),
+    'decision': ("DEC", "SELECT id, decision AS text, rationale AS detail, workstream AS scope, NULL AS paths, ts, "
+                        "src_session AS session FROM decisions"),
 }
 
 
-def add_observation(con, source, ref, kind, text, detail=None, scope=None, paths=None, ts=None):
+def add_observation(con, source, ref, kind, text, detail=None, scope=None, paths=None, ts=None, session=None):
     """Insert one observation; returns True when it was new."""
     text = (text or '').strip()
     if not text:
         return False
     cur = con.execute(
-        'INSERT OR IGNORE INTO observations (source, source_ref, kind, text, detail, scope, paths, ts, imported_at) '
-        'VALUES (?,?,?,?,?,?,?,?,?)',
+        'INSERT OR IGNORE INTO observations (source, source_ref, kind, text, detail, scope, paths, ts, imported_at, '
+        'session) VALUES (?,?,?,?,?,?,?,?,?,?)',
         (source, str(ref), kind, text, (detail or '').strip() or None, scope or None, paths or None,
-         ts or now(), now()))
+         ts or now(), now(), session or None))
     return cur.rowcount == 1
 
 
@@ -55,8 +56,12 @@ def import_recall(con, db, kinds=('gotcha', 'feedback'), since=None):
                 params = (since,)
             new = 0
             for r in src.execute(sql, params):
-                new += add_observation(con, 'recall', '%s%s' % (prefix, r['id']), kind, r['text'], r['detail'],
-                                       r['scope'], r['paths'], r['ts'])
+                ref = '%s%s' % (prefix, r['id'])
+                new += add_observation(con, 'recall', ref, kind, r['text'], r['detail'], r['scope'], r['paths'],
+                                       r['ts'], r['session'])
+                if r['session']:       # rows imported before hone kept sessions
+                    con.execute("UPDATE observations SET session = ? WHERE source = 'recall' AND source_ref = ? "
+                                "AND session IS NULL", (r['session'], ref))
             counts[kind] = new
         con.execute('COMMIT')
     except Exception:

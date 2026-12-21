@@ -29,6 +29,18 @@ def report(con):
         out.append('repeat rate (gotchas that matched an existing lesson), by month:')
         for r in rows:
             out.append('  %s  %4d gotchas  %4d repeats  %5.1f%%' % (r['m'], r['n'], r['rep'], 100.0 * r['rep'] / r['n']))
+    shown = one('SELECT COUNT(*) FROM lesson_uses WHERE lesson_id IS NOT NULL')
+    if shown:
+        out.append('lessons shown: %d times in %d sessions; outcomes: %s' % (
+            shown, one('SELECT COUNT(DISTINCT session_id) FROM lesson_uses WHERE lesson_id IS NOT NULL'), ', '.join(
+                '%s %d' % (r['o'], r['n']) for r in q("SELECT COALESCE(outcome, 'not judged yet') o, COUNT(*) n "
+                                                       "FROM lesson_uses WHERE lesson_id IS NOT NULL "
+                                                       "GROUP BY 1 ORDER BY 2 DESC, 1"))))
+        out.append('most shown (shown / followed / ignored / violated / not applicable):')
+        for r in q("SELECT lesson_id, COUNT(*) n, SUM(outcome IS 'followed') f, SUM(outcome IS 'ignored') i, "
+                   "SUM(outcome IS 'violated') v, SUM(outcome IS 'not_applicable') na FROM lesson_uses "
+                   "WHERE lesson_id IS NOT NULL GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 10"):
+            out.append('  L%-5d %4d %4d %4d %4d %4d' % (r['lesson_id'], r['n'], r['f'], r['i'], r['v'], r['na']))
     calls, cost = con.execute("SELECT COALESCE(SUM(llm_calls), 0), COALESCE(SUM(cost_usd), 0) FROM runs").fetchone()
-    out.append('consolidation spend: %d LLM calls, $%.2f reported' % (calls, cost))
+    out.append('LLM spend (consolidation, audits, outcomes): %d calls, $%.2f reported' % (calls, cost))
     return '\n'.join(out)

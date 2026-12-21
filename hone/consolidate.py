@@ -7,7 +7,7 @@ observation is never allowed to rewrite or end a lesson that newer evidence has 
 
 Adapted from the consolidation design in Hindsight (github.com/hindsightai/hindsight, MIT).
 """
-from . import embed
+from . import embed, outcomes
 from .llm import LLMError, LimitReached, extract_json
 from .retrieve import rrf
 from .store import day, fts_query, get_lesson, now
@@ -100,6 +100,8 @@ def _link(con, lesson_id, obs, effect):
         "UPDATE lessons SET proof_count = (SELECT COUNT(*) FROM lesson_sources WHERE lesson_id = ? AND effect IN "
         "('created','repeats','changes')), last_seen = MAX(last_seen, ?), updated_at = ? WHERE id = ?",
         (lesson_id, obs['ts'], now(), lesson_id))
+    if effect in ('repeats', 'changes'):
+        outcomes.mark_violated(con, (lesson_id,), obs)
     return True
 
 
@@ -227,8 +229,9 @@ def rollback(con, run_id):
 
 
 def rollback_since(con, since):
-    """Undo everything consolidation wrote since `since`: lessons it created are deleted, lessons it rewrote or
-    ended get their earlier text back, its links and audits go, and its observations become pending again."""
+    """Undo everything consolidation wrote since `since`: lessons it created are deleted (with their uses), lessons
+    it rewrote or ended get their earlier text back, its links, audits and 'violated' signals go, and its observations
+    become pending again."""
     con.execute('BEGIN')
     try:
         created = [r[0] for r in con.execute(
@@ -245,7 +248,10 @@ def rollback_since(con, since):
         con.execute('DELETE FROM lesson_history WHERE ts >= ?', (since,))
         con.execute('DELETE FROM audits WHERE ts >= ?', (since,))
         con.execute('DELETE FROM dedup_checked WHERE ts >= ?', (since,))
+        con.execute("UPDATE lesson_uses SET outcome = NULL, outcome_ts = NULL, outcome_reason = NULL, outcome_model "
+                    "= NULL WHERE outcome_model = 'signal' AND outcome_ts >= ?", (since,))
         for lid in created:
+            con.execute('DELETE FROM lesson_uses WHERE lesson_id = ?', (lid,))
             con.execute('DELETE FROM lesson_vectors WHERE lesson_id = ?', (lid,))
             con.execute('DELETE FROM lessons WHERE id = ?', (lid,))
         con.execute("UPDATE lessons SET proof_count = (SELECT COUNT(*) FROM lesson_sources s WHERE s.lesson_id = "

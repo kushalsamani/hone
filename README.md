@@ -27,7 +27,7 @@ outside call is to an LLM during consolidation, through the `claude` CLI you alr
 | | |
 |---|---|
 | **Milestone 1** (done) | import, consolidation, retrieval, stats, optional local meaning-match, a scheduled runner that respects your plan's usage limits, a quality check on every chunk |
-| Milestone 2 | outcome tracking: log every lesson shown to an agent, and whether it was followed or the mistake happened again |
+| **Milestone 2** (done) | outcome tracking: a prompt hook shows matching lessons and logs each one; once the session is over, a model call judges whether it was followed or the mistake happened again |
 | Milestone 3 | promotion: a lesson that keeps being needed becomes a skill, a hook or a test, after replay over past sessions and human approval; then it stops costing context |
 | Milestone 4 | forgetting: retire lessons that are never relevant, cap the active set |
 | Milestone 5 | any agent: an MCP server and static exports (AGENTS.md, Cursor rules), and capture from other agents' transcripts |
@@ -73,6 +73,8 @@ hone consolidate --max-calls 50         # cap the spend of one run
 hone lessons --task "fix flaky upload test" --paths api/upload.py --budget 800
 hone show L12                           # a lesson, the observations behind it, and its history
 hone stats                              # counts, compression, repeat rate by month, spend
+hone outcomes                           # judge lessons shown in sessions quiet for 30+ minutes (calls an LLM)
+hone validate outcomes --n 100          # may Haiku judge outcomes? compares it with Sonnet on the same 100 uses
 hone run                                # one scheduled tick (what launchd runs)
 hone status                             # pending work, schedule, halt state, recent runs with usage used
 hone resume                             # clear a quality halt once its cause is fixed
@@ -88,7 +90,7 @@ of `chunk_calls`, re-checking hours and usage every `check_every_calls`. After e
 sample of what changed (every rewrite, ending and merge, plus new lessons at random); if more than
 `audit_max_wrong` of the sample is wrong it rolls that chunk back and halts, because that means something
 systematic. It does not interrupt you: the halt and its report (`~/.hone/reports/`) are for the agent that fixes
-the cause.
+the cause, which the prompt hook tells (see Outcomes).
 Each run records its duration, calls and the usage before and after, so `hone status` shows what a day of
 learning costs. Usage is shared with your own work, so the same window holds both.
 
@@ -101,8 +103,11 @@ learning costs. Usage is shared with your own work, so the same window holds bot
 | `session_pause_pct` / `weekly_pause_pct` | 70 / 50 | pause thresholds |
 | `chunk_calls` / `check_every_calls` / `batch_size` | 50 / 5 / 8 | |
 | `audit_max_wrong` | 0.10 | |
-| `consolidate_model` / `audit_model` | `sonnet` / `sonnet` | judgment stays on the stronger model |
+| `consolidate_model` / `audit_model` / `outcome_model` | `sonnet` | judgment stays on the stronger model; `hone validate outcomes` may switch `outcome_model` to Haiku |
 | `import_recall`, `recall_db`, `recall_kinds` | on, `~/.claude-tools/recall/recall.db`, `gotcha,feedback` | |
+
+When nothing is left to consolidate or merge, the same gates apply to judging outcomes (below), at most `check_every_calls`
+sessions per tick.
 
 Consolidation goes oldest first, eight observations per LLM call, each batch in its own transaction. An
 interrupted run keeps what it finished; when the account's usage limit is reached it stops cleanly and the next
@@ -133,6 +138,51 @@ model cannot override:
 Two ranked lists, a BM25 match on the task and paths and the best-supported lessons in the current scope, fused by
 reciprocal rank (k = 60), then nudged by recency (linear over a year, floor 0.1) and proof count, then filled to the
 token budget. Ended lessons are never shown, but `hone show` keeps them.
+
+## Outcomes
+
+**What is injected.** `hone hook prompt` runs on Claude Code's `UserPromptSubmit` event. For a prompt of four words
+or more it picks up to three lessons, skips any already shown in this session, keeps within `HONE_INJECT_BUDGET`
+tokens (default 250), and adds them as context for the agent, not for you. A lesson shown unasked costs context on
+every prompt, so the bar is high: meaning similarity of at least 0.62 when embeddings are installed, otherwise at
+least two shared content words. One shared word ("lunch today") is never enough, and there is no fallback to the
+strongest lessons overall.
+
+```
+hone lessons (from past work; apply if relevant):
+- [L12] Run the migration check before deploying payments or billing
+```
+
+Each lesson shown is logged in `lesson_uses`. That row is the only thing the hook writes. It fails open: on any error
+it prints nothing and exits 0, it never creates a store, and `HONE_OFF=1` turns it off. It takes about 0.1 s on
+keywords alone and 0.3 to 0.4 s with the meaning match.
+
+While learning is halted, the first prompt of each session also gets one line for the agent: what halted, where the
+report is, and to fix the cause, roll back or resume, and tell you in one line. You are never interrupted for it.
+
+**Wiring it.** Add this to `~/.claude/settings.json` under `"hooks"`, using the full path to your `hone`. The
+`|| true` keeps a broken install from ever blocking a prompt (exit code 2 would):
+
+```json
+"UserPromptSubmit": [
+  {"hooks": [{"type": "command", "command": "$HOME/.local/bin/hone hook prompt 2>/dev/null || true", "timeout": 10}]}
+]
+```
+
+**How outcomes are judged.** Once a session's transcript (`~/.claude/projects/*/<session>.jsonl`) has not changed for
+30 minutes, `hone outcomes` (or the scheduled runner, once consolidation is idle) makes one call per session. The call
+gets the lessons shown and a condensed transcript from the prompt they were shown for: user and assistant text and
+tool names, at most 6,000 characters, newest kept. For each lesson it answers `followed`, `not_applicable`, `ignored`
+or `violated` (the mistake it warns about happened), with a short reason. One signal needs no call. When a gotcha
+or piece of feedback recorded later in the same session turns out to be about a lesson that was shown (consolidation
+changes the lesson with it, or the dedup pass merges the lesson it taught into the one shown), that use is marked
+`violated`. `hone validate outcomes` judges the same recent uses with Sonnet and
+with Haiku, and switches `outcome_model` to Haiku only if they agree on at least 95% of at least 20 uses. `hone stats`
+shows how often each lesson was shown and what came of it.
+
+**Privacy.** Everything stays in `~/.hone`. Transcripts are read in place and never copied. The only thing that leaves
+the machine is the judging call itself, which sends the excerpt above and the lesson text to the LLM you configured,
+under your own login, as consolidation does.
 
 ## Security
 

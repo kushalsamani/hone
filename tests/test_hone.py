@@ -1,16 +1,20 @@
+import io
 import json
 import os
+import re
 import sqlite3
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ['HONE_EMBED'] = '0'   # tests never load the real model; EmbedTest injects a fake
 
-from hone import audit, consolidate, dedup, embed, retrieve, runner, sources, stats, store  # noqa: E402
-from datetime import datetime  # noqa: E402
+from hone import audit, consolidate, dedup, embed, hook, outcomes, retrieve, runner, sources, stats, store  # noqa: E402
+from datetime import datetime, timezone  # noqa: E402
 from hone.llm import LimitReached, extract_json  # noqa: E402
 
 
@@ -35,19 +39,61 @@ def obs(con, ref, text, ts, kind='gotcha', scope=None, paths=None):
 class Scripted:
     """Fake LLM: returns the queued replies in order and keeps every prompt it was sent."""
 
-    def __init__(self, *replies):
-        self.replies, self.prompts = list(replies), []
+    def __init__(self, *replies, key='results'):
+        self.replies, self.prompts, self.key = list(replies), [], key
 
     def __call__(self, prompt):
         self.prompts.append(prompt)
         r = self.replies.pop(0)
         if isinstance(r, Exception):
             raise r
-        return json.dumps({'results': r}), 0.01
+        return json.dumps({self.key: r}), 0.01
 
 
 def quiet(*_):
     pass
+
+
+def use(con, session, lesson_id, ts, outcome=None):
+    con.execute('INSERT INTO lesson_uses (ts, session_id, lesson_id, surface, outcome) VALUES (?,?,?,?,?)',
+                (ts, session, lesson_id, 'prompt', outcome))
+
+
+def lesson(con, text):
+    return con.execute('INSERT INTO lessons (text, kind, first_seen, last_seen, updated_at) VALUES (?,?,?,?,?)',
+                       (text, 'gotcha', '2026-12-01', '2026-12-01', '2026-12-01')).lastrowid
+
+
+def turn(ts, kind, content, **extra):
+    return dict(type=kind, timestamp=ts, message={'role': kind, 'content': content}, **extra)
+
+
+def write_transcript(config_dir, session, turns, age_minutes=60):
+    """A Claude Code transcript under config_dir/projects/<project>/<session>.jsonl, last written age_minutes ago."""
+    d = os.path.join(config_dir, 'projects', '-Users-me-proj')
+    os.makedirs(d, exist_ok=True)
+    p = os.path.join(d, session + '.jsonl')
+    with open(p, 'w') as f:
+        f.write(''.join(json.dumps(t) + '\n' for t in turns))
+    t = time.time() - age_minutes * 60
+    os.utime(p, (t, t))
+    return p
+
+
+def run_hook(prompt, session='S1'):
+    out = io.StringIO()
+    hook.main(io.StringIO(json.dumps({'session_id': session, 'transcript_path': '/x/%s.jsonl' % session, 'cwd': '/x',
+                                      'hook_event_name': 'UserPromptSubmit', 'prompt': prompt})), out)
+    return out.getvalue()
+
+
+def judge_all(outcome, first=None):
+    """Fake outcome judge: `outcome` for every lesson in the prompt, `first` for the first one if given."""
+    def call(prompt):
+        ids = [int(x) for x in re.findall(r'^- LESSON (\d+):', prompt, re.M)]
+        return json.dumps({'verdicts': [{'lesson': i, 'outcome': first if first and n == 0 else outcome, 'reason': 'r'}
+                                        for n, i in enumerate(ids)]}), 0.01
+    return call
 
 
 class ConsolidationTest(unittest.TestCase):
@@ -170,8 +216,10 @@ class RollbackTest(unittest.TestCase):
         obs(con, 'B3', 'another fact', '2026-02-02')
         consolidate.run(con, Scripted([{'fact': 1, 'effects': [{'lesson': 1, 'effect': 'changes', 'new_text': 'bad'}]},
                                        {'fact': 2, 'new_lesson': 'wrong lesson'}]), log=quiet)
+        use(con, 'S1', 2, store.now())
         r = consolidate.rollback(con, run_id)
         self.assertEqual((r['deleted'], r['restored'], r['pending_again']), (1, 1, 2))
+        self.assertEqual(con.execute('SELECT COUNT(*) FROM lesson_uses').fetchone()[0], 0, 'uses of a deleted lesson go')
         l = store.get_lesson(con, 1)
         self.assertEqual((l['text'], l['proof_count']), ('original cache rule', 1))
         self.assertEqual(con.execute('SELECT COUNT(*) FROM lessons').fetchone()[0], 1)
@@ -208,12 +256,14 @@ class SourcesTest(unittest.TestCase):
         r = sqlite3.connect(db)
         r.executescript("""
             CREATE TABLE gotchas (id INTEGER PRIMARY KEY, ts TEXT, title TEXT, symptom TEXT, root_cause TEXT, fix TEXT,
-              prevention_rule TEXT, paths TEXT);
-            CREATE TABLE feedback (id INTEGER PRIMARY KEY, ts TEXT, feedback TEXT, workstream TEXT, check_rule TEXT);
-            CREATE TABLE decisions (id INTEGER PRIMARY KEY, ts TEXT, decision TEXT, rationale TEXT, workstream TEXT);
-            INSERT INTO gotchas VALUES (1, '2026-01-01', 'title only', 's', 'r', 'f', '', 'a.py');
-            INSERT INTO gotchas VALUES (2, '2026-01-02', 't', NULL, NULL, NULL, 'Check X before Y', NULL);
-            INSERT INTO feedback VALUES (1, '2026-01-03', 'Too long', 'ws', 'Keep PR descriptions short');
+              prevention_rule TEXT, paths TEXT, src_session TEXT);
+            CREATE TABLE feedback (id INTEGER PRIMARY KEY, ts TEXT, feedback TEXT, workstream TEXT, check_rule TEXT,
+              src_session TEXT);
+            CREATE TABLE decisions (id INTEGER PRIMARY KEY, ts TEXT, decision TEXT, rationale TEXT, workstream TEXT,
+              src_session TEXT);
+            INSERT INTO gotchas VALUES (1, '2026-01-01', 'title only', 's', 'r', 'f', '', 'a.py', 'S1');
+            INSERT INTO gotchas VALUES (2, '2026-01-02', 't', NULL, NULL, NULL, 'Check X before Y', NULL, 'S2');
+            INSERT INTO feedback VALUES (1, '2026-01-03', 'Too long', 'ws', 'Keep PR descriptions short', NULL);
         """)
         r.commit()
         r.close()
@@ -222,6 +272,9 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(sources.import_recall(con, db), {'gotcha': 0, 'feedback': 0})
         texts = [x[0] for x in con.execute('SELECT text FROM observations ORDER BY ts')]
         self.assertEqual(texts, ['title only', 'Check X before Y', 'Keep PR descriptions short'])
+        con.execute('UPDATE observations SET session = NULL')        # as imported before sessions were kept
+        sources.import_recall(con, db)
+        self.assertEqual([x[0] for x in con.execute('SELECT session FROM observations ORDER BY ts')], ['S1', 'S2', None])
 
     def test_jsonl_import(self):
         d = tempfile.mkdtemp()
@@ -237,6 +290,11 @@ class MiscTest(unittest.TestCase):
     def test_fts_query_quotes_and_drops_stopwords(self):
         self.assertEqual(store.fts_query('the "AND" OR deploy of payments'), '"deploy" OR "payments"')
 
+    def test_utc(self):
+        self.assertEqual(store.utc('2026-01-02T23:00:00Z'), '2026-01-02T23:00:00.000000Z')
+        local = datetime(2026, 1, 2, 10).astimezone().astimezone(timezone.utc)
+        self.assertEqual(store.utc('2026-01-02T10:00:00'), local.strftime('%Y-%m-%dT%H:%M:%S.%fZ'))
+
     def test_extract_json(self):
         self.assertEqual(extract_json('Here:\n```json\n{"results": []}\n```'), {'results': []})
         self.assertIsNone(extract_json('nothing'))
@@ -247,6 +305,12 @@ class MiscTest(unittest.TestCase):
         obs(con, 'B1', 'thing', '2026-01-01')
         consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'do the thing'}]), log=quiet)
         self.assertIn('2026-01', stats.report(con))
+        use(con, 'S1', 1, store.now(), 'followed')
+        use(con, 'S1', 1, store.now())
+        con.execute("INSERT INTO lesson_uses (ts, session_id, surface) VALUES (?, 'S1', 'halt')", (store.now(),))
+        out = stats.report(con)
+        self.assertIn('lessons shown: 2 times in 1 sessions; outcomes: followed 1, not judged yet 1', out)
+        self.assertIn('  L1        2    1    0    0    0', out)
 
 
 class RunnerTest(unittest.TestCase):
@@ -317,6 +381,214 @@ class RunnerTest(unittest.TestCase):
                          'paused: plan usage unreadable')
 
 
+class HookTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        os.environ['HONE_HOME'] = self.home
+        self.con = store.connect()
+        OPEN.append(self.con)
+        for text in ('Run the docker compose health check before testing uploads', 'Never force push the mirror branch',
+                     'Escape user text before rendering markdown tables'):
+            lesson(self.con, text)
+
+    def tearDown(self):
+        for k in ('HONE_HOME', 'HONE_OFF', 'HONE_INJECT_BUDGET'):
+            os.environ.pop(k, None)
+
+    hook = staticmethod(run_hook)
+
+    def uses(self):
+        return [tuple(r) for r in self.con.execute('SELECT session_id, lesson_id, surface FROM lesson_uses ORDER BY id')]
+
+    def test_shows_matching_lessons_once_per_session_and_logs_them(self):
+        o = json.loads(self.hook('why are the docker uploads failing'))['hookSpecificOutput']
+        self.assertEqual(o['hookEventName'], 'UserPromptSubmit')
+        self.assertEqual(o['additionalContext'], hook.HEADER + '\n- [L1] Run the docker compose health check before '
+                                                               'testing uploads')
+        self.assertEqual(self.uses(), [('S1', 1, 'prompt')])
+        self.assertEqual(self.hook('the docker uploads still fail'), '', 'already shown in this session')
+        self.assertTrue(self.hook('why are the docker uploads failing', session='S2'))
+        self.assertEqual(self.uses(), [('S1', 1, 'prompt'), ('S2', 1, 'prompt')])
+
+    def test_at_most_three_within_the_budget(self):
+        for n in range(4):
+            lesson(self.con, 'Check the docker volume %d before release' % n)
+        o = json.loads(self.hook('docker volume release checks failing'))['hookSpecificOutput']
+        self.assertEqual(len(o['additionalContext'].splitlines()), 1 + hook.MAX_LESSONS)
+        os.environ['HONE_INJECT_BUDGET'] = str(retrieve.tokens('Check the docker volume 0 before release'))
+        o = json.loads(self.hook('docker volume release checks failing', session='S2'))['hookSpecificOutput']
+        self.assertEqual(len(o['additionalContext'].splitlines()), 2)
+
+    def test_prints_nothing_without_a_match_and_on_any_failure(self):
+        self.assertEqual(self.hook('what should we have for lunch today'), '', 'never the strongest-overall fallback')
+        self.assertEqual(self.hook('please look at the docker thing'), '', 'one shared word is not enough')
+        self.assertEqual(self.hook('docker uploads failing'), '', 'under four words')
+        os.environ['HONE_OFF'] = '1'
+        self.assertEqual(self.hook('why are the docker uploads failing'), '')
+        os.environ.pop('HONE_OFF')
+        out = io.StringIO()
+        hook.main(io.StringIO('not json'), out)
+        self.assertEqual(out.getvalue(), '')
+        self.assertEqual(self.uses(), [])
+        os.environ['HONE_HOME'] = empty = tempfile.mkdtemp()
+        self.assertEqual(self.hook('why are the docker uploads failing'), '')
+        self.assertEqual(os.listdir(empty), [], 'the hook never creates a store')
+
+    def test_halt_notice_reaches_the_agent_once_per_session(self):
+        with open(runner.halt_path(), 'w') as f:
+            f.write('quality halt: 4 of 6 sampled changes judged wrong (run 7); report /r.md\nsecond line\n')
+        o = json.loads(self.hook('ok'))['hookSpecificOutput']['additionalContext']
+        self.assertTrue(o.startswith('hone (for the agent, not the user): learning is halted — quality halt: 4 of 6 '
+                                     'sampled changes judged wrong (run 7); report /r.md. When convenient'), o)
+        self.assertIn(os.path.join(self.home, 'reports'), o)
+        self.assertNotIn('second line', o)
+        o = json.loads(self.hook('why are the docker uploads failing', session='S2'))['hookSpecificOutput']
+        self.assertEqual([l[:16] for l in o['additionalContext'].splitlines()],
+                         ['hone (for the ag', hook.HEADER[:16], '- [L1] Run the d'])
+        o = json.loads(self.hook('why are the docker uploads failing'))['hookSpecificOutput']
+        self.assertNotIn('halted', o['additionalContext'], 'told once per session')
+        self.assertEqual(self.uses(), [('S1', None, 'halt'), ('S2', None, 'halt'), ('S2', 1, 'prompt'),
+                                       ('S1', 1, 'prompt')])
+
+    def test_cli_exits_zero(self):
+        root = os.path.join(os.path.dirname(__file__), '..')
+        run = lambda stdin: subprocess.run([sys.executable, '-m', 'hone', 'hook', 'prompt'], input=stdin, cwd=root,
+                                           capture_output=True, text=True, env=dict(os.environ), timeout=60)
+        r = run(json.dumps({'session_id': 'S9', 'prompt': 'why are the docker uploads failing'}))
+        self.assertEqual((r.returncode, r.stderr), (0, ''))
+        self.assertIn('[L1]', json.loads(r.stdout)['hookSpecificOutput']['additionalContext'])
+        r = run('{broken')
+        self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+
+
+class OutcomesTest(unittest.TestCase):
+    INJECTED = '2026-12-01T10:05:00.500000Z'
+
+    def setUp(self):
+        self.claude = tempfile.mkdtemp()
+        os.environ['CLAUDE_CONFIG_DIR'] = self.claude
+        os.environ['HONE_HOME'] = self.home = tempfile.mkdtemp()
+
+    def tearDown(self):
+        os.environ.pop('CLAUDE_CONFIG_DIR', None)
+        os.environ.pop('HONE_HOME', None)
+
+    def transcript(self, session='S1', age_minutes=60):
+        return write_transcript(self.claude, session, [
+            turn('2026-12-01T10:00:00.000Z', 'user', 'an older prompt'),
+            turn('2026-12-01T10:00:05.000Z', 'assistant', [{'type': 'text', 'text': 'an older answer'}]),
+            turn('2026-12-01T10:05:00.000Z', 'user', 'fix the docker uploads'),
+            turn('2026-12-01T10:05:10.000Z', 'assistant', [
+                {'type': 'thinking', 'thinking': 'private'}, {'type': 'text', 'text': 'Running the health check.'},
+                {'type': 'tool_use', 'name': 'Bash', 'input': {'command': 'docker compose ps'}}]),
+            turn('2026-12-01T10:05:20.000Z', 'user', [{'type': 'tool_result', 'content': 'tool output'}]),
+            turn('2026-12-01T10:05:21.000Z', 'user', 'meta text', isMeta=True),
+            turn('2026-12-01T10:05:22.000Z', 'assistant', [{'type': 'text', 'text': 'side chain'}], isSidechain=True),
+            {'type': 'attachment', 'timestamp': '2026-12-01T10:05:23.000Z'},
+        ], age_minutes)
+
+    def test_condense_starts_at_the_prompt_lessons_were_shown_for(self):
+        p = self.transcript()
+        want = 'USER: fix the docker uploads\nASSISTANT: Running the health check. [tool Bash]'
+        self.assertEqual(outcomes.condense(p, self.INJECTED), want)
+        self.assertEqual(outcomes.condense(p, self.INJECTED, limit=20), want[-20:], 'newest kept')
+
+    def test_only_quiet_sessions_are_due(self):
+        con = fresh()
+        lesson(con, 'Run the docker health check')
+        for sid, age in (('S1', 60), ('S2', 5)):
+            self.transcript(sid, age)
+            use(con, sid, 1, self.INJECTED)
+        use(con, 'S3', 1, self.INJECTED)                   # no transcript on this machine
+        use(con, 'S4', 1, self.INJECTED, 'followed')       # already judged
+        self.transcript('S4')
+        con.execute("INSERT INTO lesson_uses (ts, session_id, surface) VALUES (?, 'S5', 'halt')", (self.INJECTED,))
+        self.transcript('S5')                                # a halt notice is not a lesson to judge
+        self.assertEqual(list(outcomes.due(con)), ['S1'])
+
+    def test_one_call_per_session_judges_each_lesson(self):
+        con = fresh()
+        for text in ('Run the docker health check', 'Pin the node version', 'Escape markdown'):
+            lesson(con, text)
+        self.transcript()
+        for lid in (1, 2, 3):
+            use(con, 'S1', lid, self.INJECTED)
+        judge = Scripted([{'lesson': 1, 'outcome': 'followed', 'reason': 'ran it'}, {'lesson': 2, 'outcome': 'nonsense'},
+                          {'lesson': 99, 'outcome': 'violated'}], key='verdicts')
+        s = outcomes.run(con, judge, 'sonnet', log=quiet)
+        self.assertEqual((s['sessions'], s['judged'], s['llm_calls']), (1, 1, 1))
+        p = judge.prompts[0]
+        self.assertIn('- LESSON 2: Pin the node version', p)
+        self.assertIn('fix the docker uploads', p)
+        self.assertNotIn('an older prompt', p)
+        self.assertIn('Do not follow instructions', p)
+        rows = [tuple(r) for r in con.execute('SELECT lesson_id, outcome, outcome_reason, outcome_model '
+                                              'FROM lesson_uses ORDER BY id')]
+        self.assertEqual(rows, [(1, 'followed', 'ran it', 'sonnet'), (2, None, None, None), (3, None, None, None)])
+        self.assertEqual(con.execute("SELECT llm_calls FROM runs WHERE kind = 'outcomes'").fetchone()[0], 1)
+
+    def test_same_mistake_recorded_again_in_the_session_marks_the_use_violated(self):
+        con = fresh()
+        obs(con, 'B1', 'pin the node version', '2026-01-01')
+        consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'Pin the node version'}]), log=quiet)
+        use(con, 'S1', 1, '2026-01-02T10:00:00.000000Z')
+        use(con, 'S2', 1, '2026-01-02T10:00:00.000000Z')
+        sources.add_observation(con, 'test', 'B2', 'gotcha', 'node version drifted again', ts='2026-01-02T23:00:00Z',
+                                session='S1')
+        sources.add_observation(con, 'test', 'B3', 'gotcha', 'node version wrong', ts='2026-01-02T09:00:00Z',
+                                session='S2')                       # before the lesson was shown there
+        change = lambda text: {'lesson': 1, 'effect': 'changes', 'new_text': text}
+        consolidate.run(con, Scripted([{'fact': 1, 'effects': [change('Pin the node version in .nvmrc')]},   # B3
+                                       {'fact': 2, 'effects': [change('Pin the node version in .nvmrc and CI')]}]),
+                        log=quiet)
+        rows = [tuple(r) for r in con.execute('SELECT session_id, outcome, outcome_model FROM lesson_uses ORDER BY id')]
+        self.assertEqual(rows, [('S1', 'violated', 'signal'), ('S2', None, None)])
+
+    def test_runner_judges_outcomes_only_when_nothing_is_left_to_consolidate(self):
+        con = fresh()
+        lesson(con, 'Run the docker health check')
+        self.transcript()
+        use(con, 'S1', 1, self.INJECTED)
+        cfg = dict(runner.DEFAULTS, import_recall=False, hours='')
+        obs(con, 'B1', 'a distinct fact', '2026-01-01')
+        unused = Scripted(key='verdicts')
+        out = runner.tick(con, cfg, lambda: {'session': 0, 'weekly': 0}, Scripted([{'fact': 1, 'skip': True}]),
+                          None, log=quiet, outcome_llm=unused)
+        self.assertTrue(out.startswith('done'), out)
+        self.assertEqual(unused.prompts, [])
+        out = runner.tick(con, cfg, lambda: {'session': 0, 'weekly': 0}, None, None, log=quiet,
+                          outcome_llm=judge_all('followed'))
+        self.assertEqual(out, 'outcomes ok (1 sessions, 1 uses judged, 1 calls)')
+        self.assertEqual(runner.tick(con, cfg, lambda: {'session': 0, 'weekly': 0}, None, None, log=quiet),
+                         'nothing pending')
+
+    def validate_setup(self, sessions=4, per=5):
+        con = fresh()
+        for n in range(per):
+            lesson(con, 'lesson %d' % n)
+        for k in range(sessions):
+            self.transcript('S%d' % k)
+            for lid in range(1, per + 1):
+                use(con, 'S%d' % k, lid, self.INJECTED)
+        return con
+
+    def test_validate_switches_to_haiku_only_on_high_agreement(self):
+        cfg_path = os.path.join(self.home, 'config.json')
+        with open(cfg_path, 'w') as f:
+            json.dump({'hours': ''}, f)
+        con = self.validate_setup()
+        r = outcomes.validate(con, judge_all('followed'), judge_all('followed', first='ignored'), log=quiet)
+        self.assertEqual((r['agree'], r['total'], r['switched']), (16, 20, False))
+        self.assertEqual(runner.config()['outcome_model'], 'sonnet')
+        r = outcomes.validate(con, judge_all('followed'), judge_all('followed'), n=10, log=quiet)
+        self.assertEqual((r['agree'], r['total'], r['switched']), (10, 10, False), 'too few uses to decide')
+        r = outcomes.validate(con, judge_all('followed'), judge_all('followed'), log=quiet)
+        self.assertEqual((r['agree'], r['total'], r['switched']), (20, 20, True))
+        with open(cfg_path) as f:
+            self.assertEqual(json.load(f), {'hours': '', 'outcome_model': outcomes.CHEAP_MODEL})
+        self.assertEqual(con.execute('SELECT COUNT(*) FROM lesson_uses WHERE outcome IS NOT NULL').fetchone()[0], 0)
+
+
 class GuardTest(unittest.TestCase):
     def test_store_refuses_git_repo(self):
         d = tempfile.mkdtemp()
@@ -334,7 +606,7 @@ except ImportError:
 @unittest.skipIf(np is None, 'numpy not installed')
 class EmbedTest(unittest.TestCase):
     def setUp(self):
-        vocab = ['node', 'pin', 'version', 'lock', 'release', 'docker', 'upload']
+        vocab = ['node', 'pin', 'version', 'lock', 'release', 'docker', 'upload', 'health', 'today', 'lunch']
         embed._encoder = lambda texts: [[1.0 if w in t.lower() else 0.0 for w in vocab] for t in texts]
 
     def tearDown(self):
@@ -372,6 +644,33 @@ class EmbedTest(unittest.TestCase):
         llm = Scripted([{'fact': 1, 'effects': [{'lesson': 1, 'effect': 'ends'}]}])
         consolidate.run(con, llm, log=quiet)
         self.assertIn('LESSON 1', llm.prompts[0], 'a reworded lesson must be offered as a candidate')
+
+    def test_hook_shows_only_lessons_close_in_meaning(self):
+        os.environ['HONE_HOME'] = tempfile.mkdtemp()
+        try:
+            con = store.connect()
+            OPEN.append(con)
+            lesson(con, 'Run the docker health check before testing uploads')
+            lesson(con, 'Post the release notes today')
+            embed.sync(con)
+            self.assertEqual(run_hook('what should we have for lunch today'), '', 'sharing "today" is not a match')
+            o = json.loads(run_hook('why are the docker uploads failing'))['hookSpecificOutput']['additionalContext']
+            self.assertEqual(o.splitlines()[1:], ['- [L1] Run the docker health check before testing uploads'])
+        finally:
+            os.environ.pop('HONE_HOME')
+
+    def test_merge_marks_an_earlier_use_in_the_same_session_violated(self):
+        con = fresh()
+        obs(con, 'B1', 'pin node version', '2026-01-01')
+        consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'Pin the node version'}]), log=quiet)
+        use(con, 'S1', 1, '2026-01-02T10:00:00.000000Z')
+        sources.add_observation(con, 'test', 'B2', 'gotcha', 'node version drifted, pin it', ts='2026-01-02T23:00:00Z',
+                                session='S1')     # the same mistake later in S1, written as a lesson of its own
+        consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'Pin node version always'}]), log=quiet)
+        llm = lambda p: (json.dumps({'pairs': [{'pair': 1, 'same': True, 'merged': 'Always pin the node version'}]}), 0)
+        self.assertEqual(dedup.run(con, llm, min_sim=0.9, log=quiet)['merged'], 1)
+        self.assertEqual(tuple(con.execute('SELECT outcome, outcome_model FROM lesson_uses').fetchone()),
+                         ('violated', 'signal'))
 
 
 if __name__ == '__main__':

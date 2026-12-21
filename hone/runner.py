@@ -2,10 +2,12 @@
 
   1. one runner at a time (file lock); stop if a quality halt is in place
   2. import new observations from recall (no LLM) and embed new lessons (local)
-  3. nothing pending -> exit
+  3. nothing to consolidate or merge, and no outcomes due -> exit
   4. outside the allowed hours -> exit (unless an override is in force)
   5. plan usage from `claude -p /usage` (no model call): session >= pause % or week >= pause % -> exit
   6. consolidate in chunks; re-check hours and usage every few calls; grade each chunk; halt if too much is wrong
+  7. with consolidation and dedup idle: judge the outcomes of lessons shown in sessions that have gone quiet, at most
+     check_every_calls sessions per tick (each tick re-checks hours and usage first)
 
 Usage limits are shared with your own work, so the thresholds leave you the rest of the window.
 """
@@ -16,7 +18,7 @@ import shutil
 import subprocess
 from datetime import datetime
 
-from . import audit, consolidate, dedup, embed, llm, sources, store
+from . import audit, consolidate, dedup, embed, llm, outcomes, sources, store
 
 DEFAULTS = {
     'hours': '17:00-23:59',            # local time; "" means any time
@@ -29,6 +31,7 @@ DEFAULTS = {
     'audit_max_wrong': 0.10,
     'consolidate_model': 'sonnet',
     'audit_model': 'sonnet',
+    'outcome_model': 'sonnet',         # `hone validate outcomes` may switch it to Haiku
     'import_recall': True,
     'recall_db': '~/.claude-tools/recall/recall.db',
     'recall_kinds': 'gotcha,feedback',
@@ -42,6 +45,19 @@ def config():
         with open(p) as f:
             cfg.update(json.load(f))
     return cfg
+
+
+def save_config(**changes):
+    """Merge keys into config.json, keeping the rest."""
+    p = os.path.join(store.home(), 'config.json')
+    cfg = {}
+    if os.path.exists(p):
+        with open(p) as f:
+            cfg = json.load(f)
+    cfg.update(changes)
+    with open(p, 'w') as f:
+        json.dump(cfg, f, indent=2)
+        f.write('\n')
 
 
 def halt_path():
@@ -147,7 +163,8 @@ class Log:
         self.f.flush()
 
 
-def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, now_fn=datetime.now, log=None):
+def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, now_fn=datetime.now, log=None,
+         outcome_llm=None):
     """One scheduled pass. Returns a short status string."""
     cfg = cfg or config()
     log = log or Log()
@@ -160,7 +177,9 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
             if any(got.values()):
                 log('imported from recall: %s' % got)
     embed.sync(con)
-    if not consolidate.pending(con, 1) and not dedup.pairs(con, limit=1):
+    busy = consolidate.pending(con, 1) or dedup.pairs(con, limit=1)
+    due = {} if busy else outcomes.due(con)
+    if not busy and not due:
         return 'nothing pending'
     if not hours_ok(cfg, now_fn()):
         return 'outside hours'
@@ -170,6 +189,11 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
         return 'paused: ' + why
     if shutil.which('caffeinate'):
         subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())])
+    if not busy:                   # consolidation and dedup idle: judge outcomes
+        s = outcomes.run(con, outcome_llm or llm.backend(cfg['outcome_model']), cfg['outcome_model'], due,
+                         max_calls=cfg['check_every_calls'], log=log)
+        return 'outcomes %s (%d sessions, %d uses judged, %d calls)' % (s['status'], s['sessions'], s['judged'],
+                                                                         s['llm_calls'])
     consolidate_llm = consolidate_llm or llm.backend(cfg['consolidate_model'])
     audit_llm = audit_llm or llm.backend(cfg['audit_model'])
     started = store.now()

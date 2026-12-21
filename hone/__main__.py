@@ -9,13 +9,16 @@
   hone stats
   hone run                 one scheduled tick (see runner.py); hone status; hone resume (clear a quality halt)
   hone embed               embed every lesson that has no vector yet
+  hone hook prompt         Claude Code UserPromptSubmit hook: show matching lessons, log them (never fails a prompt)
+  hone outcomes [--model M] [--max-calls N]     judge whether lessons shown in finished sessions helped
+  hone validate outcomes [--n 100]              may Haiku judge outcomes? compares it with Sonnet on the same uses
 """
 import argparse
 import json
 import os
 import sys
 
-from . import consolidate, dedup, embed, llm, retrieve, runner, sources, stats, store
+from . import consolidate, dedup, embed, hook, llm, outcomes, retrieve, runner, sources, stats, store
 
 DEFAULT_RECALL_DB = '~/.claude-tools/recall/recall.db'
 
@@ -77,6 +80,27 @@ def cmd_show(a, con):
         print('\nhistory:')
         for h in hist:
             print('  %s %s: %s' % (store.day(h['ts']), h['effect'], h['old_text'] or ''))
+
+
+def cmd_outcomes(a, con):
+    model = a.model or runner.config()['outcome_model']
+    s = outcomes.run(con, llm.backend(model), model, max_calls=a.max_calls)
+    print('\n%s: %d sessions, %d uses judged, %d LLM calls, $%.2f reported.'
+          % (s['status'], s['sessions'], s['judged'], s['llm_calls'], s['cost_usd']))
+    if s['note']:
+        print('note:', s['note'])
+    if s['status'] in ('failed', 'limited'):
+        sys.exit(1)
+
+
+def cmd_validate(a, con):
+    r = outcomes.validate(con, llm.backend(outcomes.STRONG_MODEL), llm.backend(outcomes.CHEAP_MODEL), a.n)
+    print('agreement %d/%d (%.1f%%) between %s and %s, $%.2f reported'
+          % (r['agree'], r['total'], 100.0 * r['agree'] / r['total'] if r['total'] else 0, outcomes.STRONG_MODEL,
+             outcomes.CHEAP_MODEL, r['cost_usd']))
+    print('outcome_model set to %s in config.json' % outcomes.CHEAP_MODEL if r['switched'] else
+          'outcome_model unchanged (needs %d%% agreement on at least %d uses)'
+          % (100 * outcomes.AGREEMENT, outcomes.MIN_ITEMS))
 
 
 def cmd_status(a, con):
@@ -142,9 +166,20 @@ def main(argv=None):
     s.add_argument('--max-calls', type=int, default=5)
     s = sub.add_parser('rollback', help='undo everything consolidation wrote since a run started (back up first)')
     s.add_argument('run', type=int)
+    s = sub.add_parser('hook', help='Claude Code hook entry point (see README)')
+    s.add_argument('event', choices=['prompt'])
+    s = sub.add_parser('outcomes', help='judge whether lessons shown in finished sessions helped (calls an LLM)')
+    s.add_argument('--model')
+    s.add_argument('--max-calls', type=int)
+    s = sub.add_parser('validate', help='compare a cheaper outcome judge with sonnet (calls an LLM)')
+    s.add_argument('what', choices=['outcomes'])
+    s.add_argument('--n', type=int, default=100)
     a = p.parse_args(argv)
     if a.cmd == 'run':                 # owns its lock and connection
         print(runner.main())
+        return
+    if a.cmd == 'hook':                # fail-open; opens the store only if it exists
+        hook.main()
         return
     con = store.connect()
     try:
@@ -163,7 +198,8 @@ def main(argv=None):
             print('embedded %d lessons' % embed.sync(con) if embed.available() else 'embeddings not installed')
         else:
             {'import': cmd_import, 'add': cmd_add, 'consolidate': cmd_consolidate, 'lessons': cmd_lessons,
-             'show': cmd_show, 'status': cmd_status, 'resume': cmd_resume}[a.cmd](a, con)
+             'show': cmd_show, 'status': cmd_status, 'resume': cmd_resume, 'outcomes': cmd_outcomes,
+             'validate': cmd_validate}[a.cmd](a, con)
     except (llm.LLMError, FileNotFoundError, ValueError) as e:
         sys.exit('hone: %s' % e)
     finally:

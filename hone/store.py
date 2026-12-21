@@ -80,6 +80,19 @@ CREATE TABLE IF NOT EXISTS dedup_checked (
   ts TEXT NOT NULL,
   PRIMARY KEY (a, b)
 );
+-- Every time a lesson was put in front of an agent, and later whether it helped.
+CREATE TABLE IF NOT EXISTS lesson_uses (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL,
+  session_id TEXT NOT NULL,                   -- the Claude Code session it was shown in
+  lesson_id INTEGER REFERENCES lessons(id),  -- NULL for a notice that is not a lesson (surface 'halt')
+  surface TEXT NOT NULL,                      -- prompt (a lesson shown by the prompt hook) | halt (the halt notice)
+  outcome TEXT,                               -- followed | not_applicable | ignored | violated; NULL until judged
+  outcome_ts TEXT,
+  outcome_reason TEXT,
+  outcome_model TEXT                          -- the model that judged it, or 'signal' (the mistake was recorded again)
+);
+CREATE INDEX IF NOT EXISTS lesson_uses_session ON lesson_uses(session_id, lesson_id);
 CREATE TABLE IF NOT EXISTS audits (
   id INTEGER PRIMARY KEY,
   ts TEXT NOT NULL,
@@ -127,6 +140,8 @@ def db_path():
 
 RUN_COLUMNS = {'started': 'TEXT', 'ended': 'TEXT', 'session_start': 'INTEGER', 'session_end': 'INTEGER',
                'weekly_start': 'INTEGER', 'weekly_end': 'INTEGER'}
+# Columns added after a table first shipped; an older store gets them on connect.
+ADDED_COLUMNS = {'runs': RUN_COLUMNS, 'observations': {'session': 'TEXT'}}
 
 
 def inside_git_repo(path):
@@ -154,15 +169,23 @@ def connect(path=None):
     con.execute('PRAGMA journal_mode=WAL')
     con.execute('PRAGMA foreign_keys=ON')
     con.executescript(SCHEMA)
-    have = {r[1] for r in con.execute('PRAGMA table_info(runs)')}
-    for col, typ in RUN_COLUMNS.items():
-        if col not in have:
-            con.execute('ALTER TABLE runs ADD COLUMN %s %s' % (col, typ))
+    for table, cols in ADDED_COLUMNS.items():
+        have = {r[1] for r in con.execute('PRAGMA table_info(%s)' % table)}
+        for col, typ in cols.items():
+            if col not in have:
+                con.execute('ALTER TABLE %s ADD COLUMN %s %s' % (table, col, typ))
     return con
 
 
 def now():
     return datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
+
+
+def utc(ts):
+    """An ISO timestamp in now()'s format, so it compares as text with ours. A time without a zone is local time
+    (recall writes those)."""
+    t = datetime.fromisoformat(ts.replace('Z', '+00:00'))
+    return (t if t.tzinfo else t.astimezone()).astimezone(timezone.utc).strftime('%Y-%m-%dT%H:%M:%S.%fZ')
 
 
 def day(ts):
