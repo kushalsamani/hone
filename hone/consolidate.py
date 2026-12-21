@@ -232,7 +232,7 @@ def rollback_since(con, since):
     """Undo everything consolidation wrote since `since`: lessons it created are deleted (with their uses), lessons
     it rewrote or ended get their earlier text back, its links, audits and 'violated' signals go, and its observations
     become pending again."""
-    con.execute('BEGIN')
+    con.execute('BEGIN IMMEDIATE')
     try:
         created = [r[0] for r in con.execute(
             "SELECT lesson_id FROM lesson_history WHERE effect = 'created' AND ts >= ?", (since,))]

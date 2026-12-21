@@ -98,7 +98,7 @@ def check(con, llm, since, run_id=None, sample=SAMPLE):
         raise LLMError('audit reply was not {"verdicts": [...]}: %r' % (text or '')[:200])
     by_item = {v.get('item'): v for v in verdicts if isinstance(v, dict)}
     checked = wrong = 0
-    con.execute('BEGIN')
+    con.execute('BEGIN IMMEDIATE')
     for n, it in enumerate(items, 1):
         v = by_item.get(n)
         if v is None or not isinstance(v.get('ok'), bool):

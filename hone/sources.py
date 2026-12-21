@@ -44,7 +44,7 @@ def import_recall(con, db, kinds=('gotcha', 'feedback'), since=None):
     src = sqlite3.connect('file:%s?mode=ro' % db, uri=True)
     src.row_factory = sqlite3.Row
     counts = {}
-    con.execute('BEGIN')
+    con.execute('BEGIN IMMEDIATE')
     try:
         for kind in kinds:
             if kind not in RECALL_QUERIES:
@@ -74,7 +74,7 @@ def import_recall(con, db, kinds=('gotcha', 'feedback'), since=None):
 
 def import_jsonl(con, path, source='jsonl'):
     new = 0
-    con.execute('BEGIN')
+    con.execute('BEGIN IMMEDIATE')
     try:
         with open(path) as f:
             for n, line in enumerate(f, 1):
