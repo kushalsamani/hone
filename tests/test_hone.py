@@ -324,6 +324,7 @@ class RunnerTest(unittest.TestCase):
         self.home = tempfile.mkdtemp()
         os.environ['HONE_HOME'] = self.home
         os.environ['HONE_NO_NOTIFY'] = '1'
+        os.environ['HONE_NO_CAFFEINATE'] = '1'
         self.cfg = dict(runner.DEFAULTS, import_recall=False, hours='', chunk_calls=2, check_every_calls=1,
                         batch_size=1)
 

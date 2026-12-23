@@ -213,7 +213,7 @@ def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=pr
         con.execute('ROLLBACK' if dry_run else 'COMMIT')
         for sym, obs, lid, txt in actions:
             stats['actions'][sym] = stats['actions'].get(sym, 0) + 1
-            log('%s %-10s %-6s %s' % (sym, obs['source_ref'][:10], 'L%d' % lid if lid else '', txt[:140]))
+            log('%s %-10s %-6s %s' % (sym, obs['source_ref'][:10], 'L%s' % lid if lid else '', txt[:140]))
             LOG.info('action', symbol=sym, obs=obs['source_ref'], lesson=lid if isinstance(lid, int) else None,
                      dry_run=dry_run or None)
         stats['observations'] += len(batch) - sum(1 for a in actions if a[0] == '?')

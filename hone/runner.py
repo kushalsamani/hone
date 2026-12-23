@@ -236,7 +236,8 @@ def _tick(con, cfg, usage_fn, consolidate_llm, audit_llm, now_fn, log, outcome_l
              pending=con.execute('SELECT COUNT(*) FROM observations WHERE consolidated_at IS NULL').fetchone()[0])
     if halted:
         LOG.info('skip', reason='halted')
-        return 'halted: ' + open(halt_path()).read().strip()
+        with open(halt_path()) as f:
+            return 'halted: ' + f.read().strip()
     # We hold the run lock, so a run still marked 'running' was cut short (crash, sleep, kill): say so.
     cut = [r[0] for r in con.execute("SELECT id FROM runs WHERE status = 'running'")]
     if cut:
@@ -277,7 +278,7 @@ def _tick(con, cfg, usage_fn, consolidate_llm, audit_llm, now_fn, log, outcome_l
         store.set_meta(con, 'forget_last', t.date().isoformat())
         return 'forgot: %d stale, %d over the cap, %d rules proposed for retirement' % (
             len(p['stale']), len(p['weakest']), len(p['rules']))
-    if shutil.which('caffeinate'):
+    if shutil.which('caffeinate') and not os.environ.get('HONE_NO_CAFFEINATE'):
         subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())])
     if not busy:                   # consolidation and dedup idle: judge outcomes
         s = outcomes.run(con, outcome_llm or llm.backend(cfg['outcome_model'], 'outcomes'), cfg['outcome_model'], due,

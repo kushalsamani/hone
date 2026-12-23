@@ -1,7 +1,10 @@
 #!/bin/sh
 # Run hone from a checkout without installing it. Symlink this file onto your PATH.
 # Uses hone's own environment when it exists (made by scripts/install-embeddings.sh), else python3.
+# -I (isolated mode) keeps the caller's directory, PYTHONPATH and user site-packages off the import path. Hooks run
+# in whatever directory the agent is working in, so without it a `hone/` folder in that project would be imported
+# and run as code on every prompt and tool call.
 here=$(cd "$(dirname "$(readlink -f "$0" 2>/dev/null || echo "$0")")/.." && pwd)
 py="${HONE_HOME:-$HOME/.hone}/venv/bin/python"
 [ -x "$py" ] || py=python3
-PYTHONPATH="$here${PYTHONPATH:+:$PYTHONPATH}" exec "$py" -m hone "$@"
+exec "$py" -I -c 'import sys; sys.path.insert(0, sys.argv.pop(1)); from hone.__main__ import main; main()' "$here" "$@"
