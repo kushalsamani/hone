@@ -129,15 +129,14 @@ class ConsolidationTest(unittest.TestCase):
         self.assertEqual((l['status'], l['valid_to']), ('ended', '2026-04-01'))
         self.assertEqual(retrieve.lessons_for(con, 'deploy payments migration'), [])
 
-    def test_same_as_fact_merges_within_a_batch(self):
+    def test_same_as_fact_never_merges(self):
         con = fresh()
         obs(con, 'B1', 'Always pin the node version', '2026-01-01')
         obs(con, 'B2', 'Node version drifted again, pin it', '2026-01-02')
         consolidate.run(con, Scripted([{'fact': 1, 'new_lesson': 'Pin the node version in every repo'},
                                        {'fact': 2, 'same_as_fact': 1}]), log=quiet)
-        rows = con.execute('SELECT * FROM lessons').fetchall()
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]['proof_count'], 2)
+        texts = [r[0] for r in con.execute('SELECT text FROM lessons ORDER BY id')]
+        self.assertEqual(texts, ['Pin the node version in every repo', 'Node version drifted again, pin it'])
 
     def test_unshown_lesson_ids_are_ignored(self):
         con = fresh()

@@ -19,8 +19,9 @@ coding agent. For each ITEM, decide whether the action taken was right.
 - created: the LESSON must be supported by the SOURCE, specific enough to act on, and reusable beyond the one
   incident. Wrong if it invents facts, contradicts the source, or is too vague to act on.
 - repeats: the SOURCE must teach the same thing as the LESSON. Wrong if they are about different things.
-- changes: the NEW text must be supported by the SOURCE and keep what still holds from the OLD text. Wrong if it
-  drops a still-valid part or adds something unsupported.
+- changes: NEW may keep anything from OLD (earlier sources taught it); only what NEW adds beyond OLD must come from
+  the SOURCE. Wrong if that addition is unsupported, if NEW drops a still-valid part of OLD, or if NEW joins two
+  different checks into one lesson.
 - ends: the SOURCE must say the lesson no longer applies. Wrong otherwise.
 - merged: A and B must be the same lesson (an agent following either would do the same specific checks), and MERGED
   must keep every specific check, command, file and condition from both. Wrong if they were different checks, or
