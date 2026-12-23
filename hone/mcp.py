@@ -6,11 +6,13 @@ are consolidated by the scheduled runner like any other source.
 """
 import json
 import sys
+import time
 
-from . import retrieve, sources, store
+from . import logs, retrieve, sources, store
 from . import __version__
 
 PROTOCOL = '2025-06-18'
+LOG = logs.get('mcp')
 TOOLS = [
     {'name': 'lessons_for',
      'description': 'Lessons learned from past work that apply to a task. Call before starting non-trivial work.',
@@ -65,10 +67,12 @@ def handle(con, msg):
     elif method == 'tools/list':
         result = {'tools': TOOLS}
     elif method == 'tools/call':
+        t0, failed = time.monotonic(), {}
         try:
             text, err = call(con, params.get('name'), params.get('arguments') or {}), False
         except Exception as e:
-            text, err = str(e), True
+            text, err, failed = str(e), True, logs.err(e)
+        LOG.log('warn' if err else 'info', 'tool_call', tool=params.get('name'), ms=logs.ms(t0), ok=not err, **failed)
         result = {'content': [{'type': 'text', 'text': text}], 'isError': err}
     elif method == 'ping':
         result = {}
@@ -80,6 +84,7 @@ def handle(con, msg):
 def serve(stdin=None, stdout=None):
     stdin, stdout = stdin or sys.stdin, stdout or sys.stdout
     con = store.connect()
+    LOG.info('start')
     try:
         for line in stdin:
             line = line.strip()
@@ -94,3 +99,4 @@ def serve(stdin=None, stdout=None):
                 stdout.flush()
     finally:
         con.close()
+        LOG.info('stop')

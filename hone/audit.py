@@ -6,12 +6,15 @@ that means something systematic (a prompt problem, a bad source), not noise.
 """
 import json
 import random
+import time
 
-from .llm import LLMError, extract_json
+from . import logs
+from .llm import BadReply, extract_json
 from .store import now
 
 SAMPLE = 24
 DETAIL_CHARS = 500
+LOG = logs.get('audit')
 
 PROMPT = """You are checking a process that turns records from real coding work into short reusable LESSONS for a
 coding agent. For each ITEM, decide whether the action taken was right.
@@ -89,6 +92,7 @@ def build_prompt(items):
 
 def check(con, llm, since, run_id=None, sample=SAMPLE):
     """Grade a sample of the changes made since `since`. Returns (checked, wrong, cost)."""
+    t0 = time.monotonic()
     items = collect(con, since, sample)
     if not items:
         return 0, 0, 0.0
@@ -96,9 +100,10 @@ def check(con, llm, since, run_id=None, sample=SAMPLE):
     parsed = extract_json(text)
     verdicts = parsed.get('verdicts') if isinstance(parsed, dict) else None
     if not isinstance(verdicts, list):
-        raise LLMError('audit reply was not {"verdicts": [...]}: %r' % (text or '')[:200])
+        raise BadReply('audit reply was not {"verdicts": [...]}', text)
     by_item = {v.get('item'): v for v in verdicts if isinstance(v, dict)}
     checked = wrong = 0
+    bad = []
     con.execute('BEGIN IMMEDIATE')
     for n, it in enumerate(items, 1):
         v = by_item.get(n)
@@ -106,10 +111,14 @@ def check(con, llm, since, run_id=None, sample=SAMPLE):
             continue
         checked += 1
         wrong += not v['ok']
+        if not v['ok']:
+            bad.append('%s L%s' % (it['kind'], it['lesson_id']))
         con.execute('INSERT INTO audits (ts, run_id, kind, lesson_id, observation_id, ok, reason) VALUES (?,?,?,?,?,?,?)',
                     (now(), run_id, it['kind'], it['lesson_id'], it['observation_id'], int(v['ok']),
                      str(v.get('reason') or '')[:300]))
     con.execute('COMMIT')
+    LOG.info('result', sampled=len(items), checked=checked, wrong=wrong, wrong_items=bad or None,
+             cost_usd=cost, ms=logs.ms(t0))
     return checked, wrong, cost or 0.0
 
 

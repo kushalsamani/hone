@@ -7,14 +7,17 @@ observation is never allowed to rewrite or end a lesson that newer evidence has 
 
 Adapted from the consolidation design in Hindsight (github.com/hindsightai/hindsight, MIT).
 """
-from . import embed, outcomes
-from .llm import LLMError, LimitReached, extract_json
+import time
+
+from . import embed, logs, outcomes
+from .llm import BadReply, LLMError, LimitReached, extract_json
 from .retrieve import rrf
 from .store import day, fts_query, get_lesson, now
 
 EFFECTS = ('changes', 'ends')     # merging is the dedup pass's job (hone/dedup.py), never consolidation's
 PROOF_EFFECTS = ('created', 'repeats', 'changes')
 DETAIL_CHARS = 600
+LOG = logs.get('consolidate')
 
 PROMPT = """You maintain a small set of durable LESSONS that make a coding agent better over time.
 Each FACT below was recorded from real work: a bug and the rule that prevents it, feedback from a person, a decision,
@@ -176,8 +179,10 @@ def apply_results(con, batch, results):
 
 def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=print, record=True):
     """Consolidate up to `limit` pending observations. Each batch is its own transaction, so an interrupted run
-    keeps what it finished. With dry_run the model is still called but nothing is written."""
+    keeps what it finished. With dry_run the model is still called but nothing is written.
+    `log` gets lines for people, lesson text included; the structured log gets one record per action, ids only."""
     stats = {'observations': 0, 'llm_calls': 0, 'cost_usd': 0.0, 'actions': {}, 'status': 'ok', 'note': ''}
+    t0, failure = time.monotonic(), None
     rows = pending(con, limit)
     for start in range(0, len(rows), batch_size):
         if max_calls is not None and stats['llm_calls'] >= max_calls:
@@ -191,12 +196,12 @@ def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=pr
             stats['cost_usd'] += cost or 0.0
             parsed = extract_json(text)
             if not isinstance(parsed, dict) or not isinstance(parsed.get('results'), list):
-                raise LLMError('reply was not {"results": [...]}: %r' % (text or '')[:200])
+                raise BadReply('reply was not {"results": [...]}', text)
         except LimitReached as e:
-            stats['status'], stats['note'] = 'limited', str(e)[:200]
+            stats['status'], stats['note'], failure = 'limited', str(e)[:200], e
             break
         except LLMError as e:
-            stats['status'], stats['note'] = 'failed', str(e)[:200]
+            stats['status'], stats['note'], failure = 'failed', str(e)[:200], e
             break
         con.execute('BEGIN IMMEDIATE')
         try:
@@ -209,11 +214,16 @@ def run(con, llm, limit=100, batch_size=8, max_calls=None, dry_run=False, log=pr
         for sym, obs, lid, txt in actions:
             stats['actions'][sym] = stats['actions'].get(sym, 0) + 1
             log('%s %-10s %-6s %s' % (sym, obs['source_ref'][:10], 'L%d' % lid if lid else '', txt[:140]))
+            LOG.info('action', symbol=sym, obs=obs['source_ref'], lesson=lid if isinstance(lid, int) else None,
+                     dry_run=dry_run or None)
         stats['observations'] += len(batch) - sum(1 for a in actions if a[0] == '?')
     if record and not dry_run:
         con.execute('INSERT INTO runs (ts, kind, observations, llm_calls, cost_usd, status, note) '
                     'VALUES (?,?,?,?,?,?,?)', (now(), 'consolidate', stats['observations'], stats['llm_calls'],
                                                stats['cost_usd'], stats['status'], stats['note']))
+    LOG.log({'failed': 'error', 'limited': 'warn'}.get(stats['status'], 'info'), 'end', status=stats['status'],
+            observations=stats['observations'], calls=stats['llm_calls'], cost_usd=round(stats['cost_usd'], 4),
+            actions=stats['actions'], dry_run=dry_run or None, ms=logs.ms(t0), **(logs.err(failure) if failure else {}))
     return stats
 
 
@@ -224,6 +234,7 @@ def rollback(con, run_id):
         raise ValueError('no run %s' % run_id)
     out = rollback_since(con, row['started'] or row['ts'])
     con.execute("UPDATE runs SET status = 'rolled back: ' || COALESCE(status, '') WHERE id >= ?", (run_id,))
+    LOG.info('rollback', target_run=run_id, **out)
     return out
 
 

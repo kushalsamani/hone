@@ -83,6 +83,8 @@ hone run                                # one scheduled tick (what launchd runs)
 hone status                             # pending work, schedule, halt state, recent runs with usage used
 hone resume                             # clear a quality halt once its cause is fixed
 hone rollback RUN                       # undo everything consolidation wrote since a run began (backs up first)
+hone logs --level warn --since 1d       # what the background work did; -f to follow, --run N for one run
+hone doctor                             # one health summary; exit code 1 when a check fails
 ```
 
 ### The scheduled runner
@@ -111,6 +113,7 @@ learning costs. Usage is shared with your own work, so the same window holds bot
 | `promote_model` / `review_cap` | `sonnet` / 3 | drafts promotions; at most this many wait for your answer at once |
 | `max_active_lessons` | 4000 | above it, forgetting retires the weakest |
 | `import_recall`, `recall_db`, `recall_kinds` | on, `~/.claude-tools/recall/recall.db`, `gotcha,feedback` | |
+| `launchd_label` | `local.hone.run` | the job `hone doctor` checks: the `LABEL` you installed with |
 
 When nothing is left to consolidate or merge, the same gates apply to judging outcomes (below), at most `check_every_calls`
 sessions per tick.
@@ -169,9 +172,9 @@ hone lessons (from past work; apply if relevant):
 - [L12] Run the migration check before deploying payments or billing
 ```
 
-Each lesson shown is logged in `lesson_uses`. That row is the only thing the hook writes. It fails open: on any error
-it prints nothing and exits 0, it never creates a store, and `HONE_OFF=1` turns it off. It takes about 0.1 s on
-keywords alone and 0.3 to 0.4 s with the meaning match.
+Each lesson shown is logged in `lesson_uses`. That row and one line in the structured log (counts and timing, no
+text) are all the hook writes. It fails open: on any error it prints nothing and exits 0, it never creates a store,
+and `HONE_OFF=1` turns it off. It takes about 0.1 s on keywords alone and 0.3 to 0.4 s with the meaning match.
 
 While learning is halted, the first prompt of each session also gets one line for the agent: what halted, where the
 report is, and to fix the cause, roll back or resume, and tell you in one line. You are never interrupted for it.
@@ -247,7 +250,40 @@ retired at once), were taught by a single observation, and were neither followed
 `max_active_lessons` it retires the weakest, by proof count, then last shown, then last seen. Retired lessons stay in
 the store and in `hone show`; they are never shown to the agent. An installed rule that has not matched a tool call in
 90 days is only proposed for retirement, in the same one line: `approve` retires it, `reject` keeps it for another 90
-days. Each pass is logged in `runs` and `~/.hone/logs/run.log`; `hone stats` counts lessons and promotions by status.
+days. Each pass is logged in `runs` and in the structured log; `hone stats` counts lessons and promotions by status.
+
+## Logs and health
+
+Everything that runs in the background, wherever it runs (the scheduled tick, each hook invocation, the MCP server,
+each LLM call, the CLI commands that change the store), writes to one structured log, `~/.hone/logs/hone.jsonl`: one
+JSON object per line with `ts` (UTC, milliseconds), `level` (debug, info, warn, error), `component` (runner,
+consolidate, dedup, audit, outcomes, promote, forget, hook, mcp, llm, cli), `event`, `pid`, and `run` while a
+consolidation run is in progress, plus the event's fields.
+
+**What is in it:** ids (lessons, observations, promotions, runs, sessions), counts, sizes in characters, durations,
+models, tokens and reported cost per LLM call, statuses, and for an error its class, a message of at most 300
+characters and, for a failed tick, the traceback's frames. **What is never in it:** prompt, transcript, lesson or
+observation text, or the model's replies.
+
+Writers append whole lines, so concurrent processes never interleave. At 5 MB the file rotates to `hone.jsonl.1`
+.. `.5` (`HONE_LOG_MAX_BYTES`, `HONE_LOG_KEEP`); `HONE_LOG_LEVEL` sets the lowest level kept (default `info`). A record
+that cannot be written is dropped: logging never fails or slows a hook (it adds well under a millisecond).
+`launchd.out` and `launchd.err` stay as they were, launchd's capture of each tick's output and of any crash hone could
+not log itself; `run.log` is no longer written.
+
+```bash
+hone logs                               # the last 50 records, readable; -n 0 for all
+hone logs -f --component hook           # follow, across rotations
+hone logs --run 12                      # one consolidation run: every step, LLM call, audit and halt
+hone logs --level warn --since 2h       # warnings and errors; --json for the raw lines
+hone doctor
+```
+
+`hone doctor` prints one line per check, each OK, WARN or FAIL, and exits 1 on any FAIL: the last tick (FAIL when it
+failed, WARN when none ran for 45 minutes inside `hours` while work waits), the quality halt, the launchd job and its
+last exit code (macOS), the last error, hook invocations in the last 24 hours (errors, p50 and p95 per hook), LLM
+calls in the last 24 hours (failures, tokens, reported cost), pending observations and dedup pairs, embeddings, and
+store and log sizes. It only reads; the store is opened read-only.
 
 ## Security
 

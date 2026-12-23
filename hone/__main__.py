@@ -15,15 +15,18 @@
   hone promote list|show|approve|reject|retire [P4]     what waits for a yes, and the answers
   hone outcomes [--model M] [--max-calls N]     judge whether lessons shown in finished sessions helped
   hone validate outcomes [--n 100]              may Haiku judge outcomes? compares it with Sonnet on the same uses
+  hone logs [-n 50] [-f] [--run N] [--component C] [--level warn] [--since 1h] [--json]    the structured log
+  hone doctor              one health summary of the background work; exit code 1 when a check fails
 """
 import argparse
 import json
 import os
 import sys
 
-from . import consolidate, dedup, embed, hook, llm, outcomes, promote, retrieve, runner, sources, stats, store
+from . import consolidate, dedup, embed, hook, llm, logs, outcomes, promote, retrieve, runner, sources, stats, store
 
 DEFAULT_RECALL_DB = '~/.claude-tools/recall/recall.db'
+LOG = logs.get('cli')
 
 
 def cmd_import(a, con):
@@ -43,7 +46,7 @@ def cmd_add(a, con):
 
 
 def cmd_consolidate(a, con):
-    backend = llm.backend(a.model)
+    backend = llm.backend(a.model, 'consolidate')
     s = consolidate.run(con, backend, limit=a.limit, batch_size=a.batch, max_calls=a.max_calls, dry_run=a.dry_run)
     legend = {'+': 'new', '=': 'repeats', '~': 'changed', 'x': 'ended', '.': 'linked', '-': 'skipped',
               '?': 'left pending', '!': 'ignored'}
@@ -87,7 +90,7 @@ def cmd_show(a, con):
 
 def cmd_outcomes(a, con):
     model = a.model or runner.config()['outcome_model']
-    s = outcomes.run(con, llm.backend(model), model, max_calls=a.max_calls)
+    s = outcomes.run(con, llm.backend(model, 'outcomes'), model, max_calls=a.max_calls)
     print('\n%s: %d sessions, %d uses judged, %d LLM calls, $%.2f reported.'
           % (s['status'], s['sessions'], s['judged'], s['llm_calls'], s['cost_usd']))
     if s['note']:
@@ -97,7 +100,8 @@ def cmd_outcomes(a, con):
 
 
 def cmd_validate(a, con):
-    r = outcomes.validate(con, llm.backend(outcomes.STRONG_MODEL), llm.backend(outcomes.CHEAP_MODEL), a.n)
+    r = outcomes.validate(con, llm.backend(outcomes.STRONG_MODEL, 'validate'),
+                          llm.backend(outcomes.CHEAP_MODEL, 'validate'), a.n)
     print('agreement %d/%d (%.1f%%) between %s and %s, $%.2f reported'
           % (r['agree'], r['total'], 100.0 * r['agree'] / r['total'] if r['total'] else 0, outcomes.STRONG_MODEL,
              outcomes.CHEAP_MODEL, r['cost_usd']))
@@ -108,7 +112,7 @@ def cmd_validate(a, con):
 
 def cmd_review(a, con):
     cfg = runner.config()
-    s = promote.review(con, llm.backend(cfg['promote_model']), cfg['review_cap'])
+    s = promote.review(con, llm.backend(cfg['promote_model'], 'promote'), cfg['review_cap'])
     print('%s: %d proposed, %d dropped, %d LLM calls, $%.2f reported. %s'
           % (s['status'], s['proposed'], s['dropped'], s['llm_calls'], s['cost_usd'], s['note']))
 
@@ -150,6 +154,7 @@ def cmd_status(a, con):
 
 
 def cmd_resume(a, con):
+    LOG.info('resume', halted=os.path.exists(runner.halt_path()))
     if os.path.exists(runner.halt_path()):
         os.remove(runner.halt_path())
         print('halt cleared; the next tick resumes')
@@ -208,7 +213,25 @@ def main(argv=None):
     s = sub.add_parser('validate', help='compare a cheaper outcome judge with sonnet (calls an LLM)')
     s.add_argument('what', choices=['outcomes'])
     s.add_argument('--n', type=int, default=100)
+    s = sub.add_parser('logs', help='the structured log, readable (ids and counts only, never text)')
+    s.add_argument('-n', type=int, default=50, help='how many records, newest last (0: every match)')
+    s.add_argument('-f', '--follow', action='store_true', help='then keep printing new records until Ctrl-C')
+    s.add_argument('--run', type=int)
+    s.add_argument('--component')
+    s.add_argument('--level', choices=list(logs.LEVELS), help='this level and above')
+    s.add_argument('--since', help='30m, 1h, 2d')
+    s.add_argument('--json', action='store_true', help='raw JSON lines')
+    sub.add_parser('doctor', help='one health summary: OK, WARN or FAIL per check; exit code 1 on any FAIL')
     a = p.parse_args(argv)
+    if a.cmd == 'logs':                # reads the log files only
+        try:
+            logs.show(sys.stdout, a.n, a.follow, a.run, a.component, a.level, a.since, a.json)
+        except ValueError as e:
+            sys.exit('hone: %s' % e)
+        return
+    if a.cmd == 'doctor':              # reads only; the store is opened read-only
+        from . import doctor
+        sys.exit(doctor.main())
     if a.cmd == 'mcp':                 # long-lived stdio server; owns its connection
         from . import mcp
         mcp.serve()
@@ -231,7 +254,7 @@ def main(argv=None):
             print(consolidate.rollback(con, a.run))
             embed.sync(con)
         elif a.cmd == 'dedup':
-            print(dedup.run(con, llm.backend(runner.config()['consolidate_model']), max_calls=a.max_calls))
+            print(dedup.run(con, llm.backend(runner.config()['consolidate_model'], 'dedup'), max_calls=a.max_calls))
         elif a.cmd == 'embed':
             print('embedded %d lessons' % embed.sync(con) if embed.available() else 'embeddings not installed')
         else:
@@ -239,6 +262,7 @@ def main(argv=None):
              'show': cmd_show, 'status': cmd_status, 'resume': cmd_resume, 'outcomes': cmd_outcomes,
              'validate': cmd_validate, 'review': cmd_review, 'promote': cmd_promote}[a.cmd](a, con)
     except (llm.LLMError, FileNotFoundError, ValueError) as e:
+        LOG.error('command_failed', command=a.cmd, **logs.err(e))
         sys.exit('hone: %s' % e)
     finally:
         con.close()

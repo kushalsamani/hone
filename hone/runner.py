@@ -21,9 +21,12 @@ import json
 import os
 import shutil
 import subprocess
+import time
 from datetime import datetime
 
-from . import audit, consolidate, dedup, embed, forget, llm, outcomes, promote, sources, store
+from . import audit, consolidate, dedup, embed, forget, llm, logs, outcomes, promote, sources, store
+
+LOG = logs.get('runner')
 
 REVIEW_AT = '12:00'               # local time of the daily promotion review
 
@@ -45,6 +48,7 @@ DEFAULTS = {
     'import_recall': True,
     'recall_db': '~/.claude-tools/recall/recall.db',
     'recall_kinds': 'gotcha,feedback',
+    'launchd_label': 'local.hone.run',  # the job `hone doctor` checks: the LABEL scripts/install-launchd.sh used
 }
 
 
@@ -151,8 +155,8 @@ def halt_report(con, run_id, checked, wrong):
              '%d of %d sampled changes in run %d were judged wrong (limit: %d%%).' % (
                  wrong, checked, run_id, 100 * DEFAULTS['audit_max_wrong']),
              'The chunk was rolled back automatically, so none of its changes remain. Nothing more is written until',
-             'the halt is cleared. This report is for the agent that fixes the cause (the items below, the run log',
-             '~/.hone/logs/run.log, `hone status`); the person using hone has nothing to do.', '',
+             'the halt is cleared. This report is for the agent that fixes the cause (the items below,',
+             '`hone logs --run %d`, `hone status`); the person using hone has nothing to do.' % run_id, '',
              '## Items judged wrong', '']
     for a in con.execute('SELECT a.kind, a.reason, o.source_ref, o.text otext, l.text ltext FROM audits a '
                          'JOIN observations o ON o.id = a.observation_id LEFT JOIN lessons l ON l.id = a.lesson_id '
@@ -162,15 +166,27 @@ def halt_report(con, run_id, checked, wrong):
     return '\n'.join(lines)
 
 
-class Log:
-    def __init__(self):
-        d = os.path.join(store.home(), 'logs')
-        os.makedirs(d, exist_ok=True)
-        self.f = open(os.path.join(d, 'run.log'), 'a')
+def quiet(*_):
+    """The runner has no terminal: the lines the CLI prints (lesson text included) go nowhere. The structured log
+    keeps the ids, counts and timings."""
 
-    def __call__(self, msg):
-        self.f.write('%s %s\n' % (datetime.now().strftime('%Y-%m-%d %H:%M:%S'), msg))
-        self.f.flush()
+
+def read_usage(usage_fn, phase):
+    """usage_fn(), with one record of what it read and how long the read took."""
+    t0 = time.monotonic()
+    u = usage_fn()
+    LOG.log('info' if u else 'warn', 'usage', phase=phase, ok=bool(u), ms=logs.ms(t0), **(u or {}))
+    return u
+
+
+def over_logged(cfg, u, event, **fields):
+    """over(), and when it says stop, one record with the readings and the thresholds."""
+    why = over(cfg, u)
+    if why:
+        LOG.info(event, reason='paused' if u else 'usage_unreadable', session=(u or {}).get('session'),
+                 weekly=(u or {}).get('weekly'), session_pause_pct=cfg['session_pause_pct'],
+                 weekly_pause_pct=cfg['weekly_pause_pct'], **fields)
+    return why
 
 
 def review_tick(con, cfg, usage_fn, t, review_llm, log):
@@ -179,11 +195,12 @@ def review_tick(con, cfg, usage_fn, t, review_llm, log):
                                                   store.get_meta(con, 'review_last') != t.date().isoformat())):
         return None
     if len(promote.pending(con)) < cfg['review_cap'] and promote.candidates(con):
-        why = over(cfg, usage_fn())
+        why = over_logged(cfg, read_usage(usage_fn, 'review'), 'review_deferred')
         if why:
             store.set_meta(con, 'review_due', t.isoformat(timespec='minutes'))
             return 'review deferred: ' + why
-        s = promote.review(con, review_llm or llm.backend(cfg['promote_model']), cfg['review_cap'], log=log)
+        s = promote.review(con, review_llm or llm.backend(cfg['promote_model'], 'promote'), cfg['review_cap'],
+                           log=log)
         if s['status'] == 'limited':
             store.set_meta(con, 'review_due', t.isoformat(timespec='minutes'))
             return 'review limited: ' + s['note']
@@ -197,12 +214,33 @@ def review_tick(con, cfg, usage_fn, t, review_llm, log):
 
 def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, now_fn=datetime.now, log=None,
          outcome_llm=None, review_llm=None):
-    """One scheduled pass. Returns a short status string."""
-    cfg = cfg or config()
-    log = log or Log()
-    if os.path.exists(halt_path()):
+    """One scheduled pass. Returns a short status string; what it weighed, decided and did goes to the structured
+    log, between tick_start and tick_end (or tick_failed, with the traceback)."""
+    t0 = time.monotonic()
+    try:
+        out = _tick(con, cfg or config(), usage_fn, consolidate_llm, audit_llm, now_fn, log or quiet, outcome_llm,
+                    review_llm)
+        LOG.info('tick_end', status=out.split(':')[0].split(' (')[0], ms=logs.ms(t0))
+        return out
+    except Exception:
+        LOG.exception('tick_failed', ms=logs.ms(t0))
+        raise
+    finally:
+        logs.set_run(None)
+
+
+def _tick(con, cfg, usage_fn, consolidate_llm, audit_llm, now_fn, log, outcome_llm, review_llm):
+    halted = os.path.exists(halt_path())
+    LOG.info('tick_start', halted=halted, hours=cfg.get('hours'), in_hours=hours_ok(cfg, now_fn()),
+             override=cfg.get('ignore_hours_until') or None,
+             pending=con.execute('SELECT COUNT(*) FROM observations WHERE consolidated_at IS NULL').fetchone()[0])
+    if halted:
+        LOG.info('skip', reason='halted')
         return 'halted: ' + open(halt_path()).read().strip()
     # We hold the run lock, so a run still marked 'running' was cut short (crash, sleep, kill): say so.
+    cut = [r[0] for r in con.execute("SELECT id FROM runs WHERE status = 'running'")]
+    if cut:
+        LOG.warn('interrupted_runs', runs=cut)
     con.execute("UPDATE runs SET status = 'interrupted', ended = COALESCE(ended, ?) WHERE status = 'running'",
                 (store.now(),))
     if cfg.get('import_recall'):
@@ -210,8 +248,10 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
         if os.path.exists(db):
             got = sources.import_recall(con, db, [k for k in cfg['recall_kinds'].split(',') if k])
             if any(got.values()):
-                log('imported from recall: %s' % got)
-    embed.sync(con)
+                LOG.info('import', source='recall', **got)
+    n = embed.sync(con)
+    if n:
+        LOG.info('embedded', lessons=n)
     t = now_fn()
     reviewed = review_tick(con, cfg, usage_fn, t, review_llm, log)
     if reviewed:
@@ -221,13 +261,17 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
     forgetting = not busy and not due and store.get_meta(con, 'forget_last') != t.date().isoformat() \
         and any(forget.plan(con, cfg['max_active_lessons']).values())
     if not busy and not due and not forgetting:
+        LOG.info('skip', reason='nothing_pending')
         return 'nothing pending'
+    work = 'consolidate' if busy else 'outcomes' if due else 'forget'
     if not hours_ok(cfg, now_fn()):
+        LOG.info('skip', reason='outside_hours', work=work)
         return 'outside hours'
-    u0 = usage_fn()
-    why = over(cfg, u0)
+    u0 = read_usage(usage_fn, 'start')
+    why = over_logged(cfg, u0, 'skip', work=work)
     if why:
         return 'paused: ' + why
+    LOG.info('work', kind=work, sessions=len(due) or None)
     if forgetting:                 # everything else idle: once a day, no model call
         p = forget.run(con, cfg['max_active_lessons'], log=log)
         store.set_meta(con, 'forget_last', t.date().isoformat())
@@ -236,15 +280,17 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
     if shutil.which('caffeinate'):
         subprocess.Popen(['caffeinate', '-i', '-w', str(os.getpid())])
     if not busy:                   # consolidation and dedup idle: judge outcomes
-        s = outcomes.run(con, outcome_llm or llm.backend(cfg['outcome_model']), cfg['outcome_model'], due,
+        s = outcomes.run(con, outcome_llm or llm.backend(cfg['outcome_model'], 'outcomes'), cfg['outcome_model'], due,
                          max_calls=cfg['check_every_calls'], log=log)
         return 'outcomes %s (%d sessions, %d uses judged, %d calls)' % (s['status'], s['sessions'], s['judged'],
                                                                          s['llm_calls'])
-    consolidate_llm = consolidate_llm or llm.backend(cfg['consolidate_model'])
-    audit_llm = audit_llm or llm.backend(cfg['audit_model'])
+    dedup_llm = consolidate_llm or llm.backend(cfg['consolidate_model'], 'dedup')
+    consolidate_llm = consolidate_llm or llm.backend(cfg['consolidate_model'], 'consolidate')
+    audit_llm = audit_llm or llm.backend(cfg['audit_model'], 'audit')
     started = store.now()
     run_id = con.execute('INSERT INTO runs (ts, kind, status, started, session_start, weekly_start) VALUES (?,?,?,?,?,?)',
                          (started, 'run', 'running', started, u0['session'], u0['weekly'])).lastrowid
+    logs.set_run(run_id)
     calls = observed = 0
     cost = 0.0
     status = 'ok'
@@ -256,7 +302,7 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
                 s = consolidate.run(con, consolidate_llm, limit=step * cfg['batch_size'],
                                     batch_size=cfg['batch_size'], max_calls=step, record=False, log=log)
             else:                      # backlog clear: merge near-duplicates, the only place lessons merge
-                s = dedup.run(con, consolidate_llm, max_calls=step, log=log)
+                s = dedup.run(con, dedup_llm, max_calls=step, log=log)
                 s['observations'] = 0
             embed.sync(con)
             chunk_calls += s['llm_calls']
@@ -271,8 +317,9 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
                 break
             if not hours_ok(cfg, now_fn()):
                 status = 'stopped: outside hours'
+                LOG.info('stop', reason='outside_hours')
                 break
-            why = over(cfg, usage_fn())
+            why = over_logged(cfg, read_usage(usage_fn, 'check'), 'stop')
             if why:
                 status = 'paused: ' + why
                 break
@@ -281,26 +328,30 @@ def tick(con, cfg=None, usage_fn=usage, consolidate_llm=None, audit_llm=None, no
                 checked, wrong, acost = audit.check(con, audit_llm, chunk_start, run_id)
             except llm.LLMError as e:
                 checked, wrong, acost = 0, 0, 0.0
-                log('audit failed: %s' % e)
+                LOG.warn('audit_failed', **logs.err(e))
             calls += 1 if checked else 0
             cost += acost
-            log('audit: %d checked, %d wrong' % (checked, wrong))
             if checked >= 5 and wrong / checked > cfg['audit_max_wrong']:
                 msg = 'quality halt: %d of %d sampled changes judged wrong (run %d)' % (wrong, checked, run_id)
                 report = write_report('halt', halt_report(con, run_id, checked, wrong))
                 undone = consolidate.rollback_since(con, chunk_start)
                 with open(halt_path(), 'w') as f:
                     f.write('%s; chunk rolled back %s; report %s\n' % (msg, undone, report))
+                LOG.error('quality_halt', checked=checked, wrong=wrong, max_wrong=cfg['audit_max_wrong'],
+                          report=report, **undone)
                 status = msg
-    u1 = usage_fn()
+    u1 = read_usage(usage_fn, 'end')
     con.execute('UPDATE runs SET status = ?, ended = ?, observations = ?, llm_calls = ?, cost_usd = ?, '
                 'session_end = ?, weekly_end = ? WHERE id = ?',
                 (status, store.now(), observed, calls, cost, (u1 or {}).get('session'), (u1 or {}).get('weekly'),
                  run_id))
+    LOG.info('run_end', status=status.split(':')[0], observations=observed, calls=calls, cost_usd=round(cost, 4),
+             session_start=u0['session'], session_end=(u1 or {}).get('session'), weekly_start=u0['weekly'],
+             weekly_end=(u1 or {}).get('weekly'))
     if status == 'done' and con.execute('SELECT COUNT(*) FROM observations').fetchone()[0] > 500 \
             and not con.execute("SELECT value FROM meta WHERE key = 'backfill_done'").fetchone():
         con.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('backfill_done', ?)", (store.now(),))
-        log('backfill finished')
+        LOG.info('backfill_done')
     return '%s (%d observations, %d calls)' % (status, observed, calls)
 
 
@@ -310,15 +361,14 @@ def main():
     try:
         fcntl.flock(lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
+        LOG.info('skip', reason='locked')
         return 'another run is in progress'
-    log = Log()
-    con = store.connect()
     try:
-        result = tick(con, log=log)
-    except Exception as e:  # a scheduled job must leave a trace, not a silent exit
-        log('error: %r' % e)
+        con = store.connect()
+    except Exception:          # a scheduled job must leave a trace, not a silent exit (tick() logs its own failures)
+        LOG.exception('tick_failed')
         raise
+    try:
+        return tick(con)
     finally:
         con.close()
-    log('tick: ' + result)
-    return result

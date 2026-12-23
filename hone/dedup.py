@@ -5,12 +5,15 @@ was where it went wrong. Here two lessons are compared side by side, only when t
 merge must keep every specific check from both. Each decision is remembered, so a pair is judged once.
 Needs local embeddings (hone/embed.py); without them the pass does nothing.
 """
-from . import embed, outcomes
-from .llm import LLMError, LimitReached, extract_json
+import time
+
+from . import embed, logs, outcomes
+from .llm import BadReply, LLMError, LimitReached, extract_json
 from .store import now
 
 MIN_SIM = 0.85
 BATCH = 8
+LOG = logs.get('dedup')
 
 PROMPT = """Each PAIR below holds two LESSONS a coding agent follows. Decide whether they are the same lesson: an agent
 following A would do everything B asks, and an agent following B would do everything A asks. Different checks,
@@ -69,6 +72,7 @@ def merge(con, keep, drop, text):
 
 def run(con, llm, max_calls=None, min_sim=MIN_SIM, log=print):
     stats = {'pairs': 0, 'merged': 0, 'llm_calls': 0, 'cost_usd': 0.0, 'status': 'ok', 'note': ''}
+    t0, failure = time.monotonic(), None
     todo = pairs(con, limit=(max_calls or 50) * BATCH, min_sim=min_sim)
     for start in range(0, len(todo), BATCH):
         if max_calls is not None and stats['llm_calls'] >= max_calls:
@@ -86,12 +90,12 @@ def run(con, llm, max_calls=None, min_sim=MIN_SIM, log=print):
             stats['cost_usd'] += cost or 0.0
             parsed = extract_json(reply)
             if not isinstance(parsed, dict) or not isinstance(parsed.get('pairs'), list):
-                raise LLMError('reply was not {"pairs": [...]}: %r' % (reply or '')[:200])
+                raise BadReply('reply was not {"pairs": [...]}', reply)
         except LimitReached as e:
-            stats['status'], stats['note'] = 'limited', str(e)[:200]
+            stats['status'], stats['note'], failure = 'limited', str(e)[:200], e
             break
         except LLMError as e:
-            stats['status'], stats['note'] = 'failed', str(e)[:200]
+            stats['status'], stats['note'], failure = 'failed', str(e)[:200], e
             break
         con.execute('BEGIN IMMEDIATE')
         try:
@@ -109,9 +113,13 @@ def run(con, llm, max_calls=None, min_sim=MIN_SIM, log=print):
                     merge(con, a, b, merged)
                     stats['merged'] += 1
                     log('M L%d <- L%d %.2f %s' % (a, b, s, merged[:140]))
+                    LOG.info('merge', keep=a, drop=b, sim=round(s, 3))
             embed.sync(con)
             con.execute('COMMIT')
         except Exception:
             con.execute('ROLLBACK')
             raise
+    LOG.log({'failed': 'error', 'limited': 'warn'}.get(stats['status'], 'info'), 'end', status=stats['status'],
+            pairs=stats['pairs'], merged=stats['merged'], calls=stats['llm_calls'],
+            cost_usd=round(stats['cost_usd'], 4), ms=logs.ms(t0), **(logs.err(failure) if failure else {}))
     return stats

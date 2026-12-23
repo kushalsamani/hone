@@ -12,9 +12,10 @@ from datetime import date
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
 os.environ['HONE_EMBED'] = '0'   # tests never load the real model; EmbedTest injects a fake
+os.environ['HOME'] = tempfile.mkdtemp()   # a test without HONE_HOME must never log into the real ~/.hone
 
-from hone import (audit, consolidate, dedup, embed, forget, hook, outcomes, promote, retrieve, runner,  # noqa: E402
-                  sources, stats, store)
+from hone import (audit, consolidate, dedup, doctor, embed, forget, hook, llm, logs, mcp, outcomes,  # noqa: E402
+                  promote, retrieve, runner, sources, stats, store)
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from hone.llm import LLMError, LimitReached, extract_json  # noqa: E402
 
@@ -86,6 +87,11 @@ def run_hook(prompt, session='S1'):
     hook.main(io.StringIO(json.dumps({'session_id': session, 'transcript_path': '/x/%s.jsonl' % session, 'cwd': '/x',
                                       'hook_event_name': 'UserPromptSubmit', 'prompt': prompt})), out)
     return out.getvalue()
+
+
+def records(home):
+    with open(os.path.join(home, 'logs', 'hone.jsonl')) as f:
+        return [json.loads(line) for line in f]
 
 
 def judge_all(outcome, first=None):
@@ -449,6 +455,24 @@ class HookTest(unittest.TestCase):
         self.assertNotIn('halted', o['additionalContext'], 'told once per session')
         self.assertEqual(self.uses(), [('S1', None, 'halt'), ('S2', None, 'halt'), ('S2', 1, 'prompt'),
                                        ('S1', 1, 'prompt')])
+
+    def test_one_log_record_per_invocation_and_an_error_record_on_failure(self):
+        self.hook('why are the docker uploads failing')
+        self.hook('ok')
+        out = io.StringIO()
+        hook.main(io.StringIO('{}'), out, event='session')
+        pick, hook.pick = hook.pick, lambda *a: 1 / 0
+        try:
+            self.assertEqual(self.hook('why are the docker uploads failing', session='S3'), '', 'still fails open')
+        finally:
+            hook.pick = pick
+        rs = records(self.home)
+        self.assertEqual([(r['component'], r['event'], r['level']) for r in rs], [
+            ('hook', 'prompt', 'info'), ('hook', 'prompt', 'info'), ('hook', 'session', 'info'),
+            ('hook', 'prompt', 'error')])
+        self.assertEqual((rs[0]['lessons'], rs[0]['session'], rs[1]['lessons'], rs[2]['notes']), ([1], 'S1', [], 0))
+        self.assertEqual((rs[3]['error'], rs[3]['message']), ('ZeroDivisionError', 'division by zero'))
+        self.assertTrue(all(isinstance(r['ms'], float) for r in rs))
 
     def test_cli_exits_zero(self):
         root = os.path.join(os.path.dirname(__file__), '..')
@@ -913,6 +937,238 @@ class ScheduleTest(unittest.TestCase):
                         "(?, 'gotcha', ?, ?, ?, 'x')", (text, proof, seen, seen))
         use(con, 'S1', 3, ago(1))
         self.assertEqual(forget.plan(con, 2)['weakest'], [4, 2], 'lowest proof, then never shown, then oldest last_seen')
+
+
+def write_many(n):
+    """A writer process for the concurrency test (module level, so a spawned process can import it)."""
+    log = logs.get('runner')
+    for i in range(n):
+        log.info('burst', i=i, pad='x' * 300)
+
+
+class LogsTest(unittest.TestCase):
+    def setUp(self):
+        os.environ['HONE_HOME'] = self.home = tempfile.mkdtemp()
+        self.path = os.environ['PATH']
+
+    def tearDown(self):
+        for k in ('HONE_HOME', 'HONE_LOG_MAX_BYTES', 'HONE_LOG_KEEP', 'HONE_LOG_LEVEL', 'FAKE_CLAUDE', 'HONE_LLM'):
+            os.environ.pop(k, None)
+        os.environ['PATH'] = self.path
+        logs.set_run(None)
+
+    def log(self):
+        return records(self.home)
+
+    def test_records_are_json_lines_with_the_required_keys(self):
+        log = logs.get('runner')
+        log.info('tick_start', pending=3, override=None)
+        logs.set_run(7)
+        log.warn('usage', session=71)
+        logs.set_run(None)
+        log.debug('hidden at the default level')
+        a, b = self.log()
+        self.assertEqual({k: a[k] for k in ('level', 'component', 'event', 'pid', 'pending')},
+                         {'level': 'info', 'component': 'runner', 'event': 'tick_start', 'pid': os.getpid(),
+                          'pending': 3})
+        self.assertRegex(a['ts'], r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$')
+        self.assertFalse({'run', 'override'} & set(a), 'no run outside a run; None fields are left out')
+        self.assertEqual((b['run'], b['level']), (7, 'warn'))
+        os.environ['HONE_LOG_LEVEL'] = 'debug'
+        log.debug('shown')
+        self.assertEqual(self.log()[-1]['event'], 'shown')
+
+    def test_exception_keeps_the_frames_and_a_capped_message(self):
+        try:
+            raise ValueError('m' * 1000)
+        except ValueError:
+            logs.get('runner').exception('tick_failed', ms=1.0)
+        r = self.log()[0]
+        self.assertEqual((r['level'], r['error'], len(r['message'])), ('error', 'ValueError', logs.ERROR_CHARS))
+        self.assertIn('test_exception_keeps_the_frames', r['traceback'])
+        self.assertNotIn('mmm', r['traceback'])
+
+    def test_rotation_keeps_exactly_n_files(self):
+        os.environ.update(HONE_LOG_MAX_BYTES='500', HONE_LOG_KEEP='3')
+        for i in range(200):
+            logs.get('runner').info('burst', i=i)
+        rotated = sorted(f for f in os.listdir(os.path.join(self.home, 'logs')) if f.startswith('hone.jsonl.')
+                         and not f.endswith('.lock'))
+        self.assertEqual(rotated, ['hone.jsonl.1', 'hone.jsonl.2', 'hone.jsonl.3'])
+        self.assertEqual(next(logs.records())['i'], 199, 'newest first, across files')
+
+    def test_concurrent_writers_leave_only_whole_lines(self):
+        import multiprocessing
+        os.environ.update(HONE_LOG_MAX_BYTES='20000', HONE_LOG_KEEP='200')   # rotate often, lose nothing
+        procs = [multiprocessing.get_context('spawn').Process(target=write_many, args=(200,)) for _ in range(4)]
+        for p in procs:
+            p.start()
+        for p in procs:
+            p.join(120)
+            self.assertEqual(p.exitcode, 0)
+            p.close()
+        lines = []
+        for f in logs.files():
+            with open(f) as fh:
+                lines += fh.read().splitlines()
+        recs = [json.loads(line) for line in lines]        # a torn line would not parse
+        self.assertEqual(len({(r['pid'], r['i']) for r in recs}), len(recs))
+        self.assertEqual(len(recs), 800)
+        self.assertGreater(len(logs.files()), 10)
+
+    def test_a_logging_failure_never_raises(self):
+        with open(os.path.join(self.home, 'logs'), 'w'):
+            pass                                            # logs/ is a file: nothing can be written
+        logs.get('runner').info('tick_start')
+        logs.get('runner').exception('no exception being handled')
+        os.environ['HONE_HOME'] = missing = os.path.join(self.home, 'missing')
+        logs.get('hook').info('prompt')
+        self.assertFalse(os.path.exists(missing), 'logging never creates HONE_HOME')
+
+    def test_llm_calls_are_logged_with_tokens_and_failures(self):
+        bindir = tempfile.mkdtemp()
+        with open(os.path.join(bindir, 'claude'), 'w') as f:     # a stand-in for the CLI: prints FAKE_CLAUDE
+            f.write('#!%s\nimport os, sys\nsys.stdin.read()\nprint(os.environ["FAKE_CLAUDE"])\n' % sys.executable)
+        os.chmod(os.path.join(bindir, 'claude'), 0o755)
+        os.environ['PATH'] = bindir + os.pathsep + self.path
+        os.environ['FAKE_CLAUDE'] = json.dumps({'result': '{"verdicts": []}', 'total_cost_usd': 0.02, 'usage': {
+            'input_tokens': 10, 'output_tokens': 5, 'cache_read_input_tokens': 300, 'cache_creation_input_tokens': 40}})
+        self.assertEqual(llm.backend('sonnet', 'audit')('prompt text'), ('{"verdicts": []}', 0.02))
+        os.environ['FAKE_CLAUDE'] = json.dumps({'is_error': True, 'result': "You've reached your usage limit"})
+        with self.assertRaises(LimitReached):
+            llm.backend('sonnet', 'consolidate')('p')
+        os.environ['HONE_LLM'], os.environ['HONE_LLM_CMD'] = 'cmd', 'false'
+        with self.assertRaises(LLMError):
+            llm.backend(step='outcomes')('p')
+        os.environ.pop('HONE_LLM_CMD')
+        ok, limited, failed = self.log()
+        self.assertEqual({k: ok.get(k) for k in ('component', 'event', 'level', 'step', 'model', 'ok', 'prompt_chars',
+                                                'reply_chars', 'input_tokens', 'output_tokens', 'cache_read_tokens',
+                                                'cache_creation_tokens', 'cost_usd')},
+                         {'component': 'llm', 'event': 'call', 'level': 'info', 'step': 'audit', 'model': 'sonnet',
+                          'ok': True, 'prompt_chars': 11, 'reply_chars': 16, 'input_tokens': 10, 'output_tokens': 5,
+                          'cache_read_tokens': 300, 'cache_creation_tokens': 40, 'cost_usd': 0.02})
+        self.assertEqual((limited['level'], limited['ok'], limited['limited'], limited['error']),
+                         ('warn', False, True, 'LimitReached'))
+        self.assertEqual((failed['step'], failed['limited'], failed['error']), ('outcomes', False, 'LLMError'))
+
+    def test_no_text_reaches_the_log(self):
+        con = store.connect()
+        OPEN.append(con)
+        obs(con, 'B1', 'Quokkafact the zebra pipeline broke on deploy', '2026-01-01')
+        obs(con, 'B2', 'Quokkafact again: the zebra pipeline needs a second check', '2026-01-02')
+        make = Scripted([{'fact': 1, 'new_lesson': 'Marmosetlesson: check the zebra pipeline before deploy'}],
+                        [{'fact': 1, 'effects': [{'lesson': 1, 'effect': 'changes', 'why': 'Ocelotwhy',
+                                                  'new_text': 'Marmosetlesson: check the zebra pipeline twice'}]}])
+        judge = lambda p: (json.dumps({'verdicts': [{'item': n, 'ok': True, 'reason': 'Ocelotreason'}
+                                                    for n in (1, 2)]}), 0.0)
+        cfg = dict(runner.DEFAULTS, import_recall=False, hours='', chunk_calls=2, check_every_calls=1, batch_size=1)
+        self.assertTrue(runner.tick(con, cfg, lambda: {'session': 1, 'weekly': 1}, make, judge, log=quiet)
+                        .startswith('done'))
+        obs(con, 'B3', 'Quokkafact third', '2026-01-03')
+        self.assertEqual(consolidate.run(con, lambda p: ('Tapirreply, not JSON', None), log=quiet)['status'], 'failed')
+        self.assertIn('Marmosetlesson', run_hook('why is the zebra pipeline Quokkaprompt failing'))
+        mcp.handle(con, {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/call', 'params': {
+            'name': 'lessons_for', 'arguments': {'task': 'zebra pipeline Quokkatask'}}})
+        with open(logs.path()) as f:
+            text = f.read()
+        for secret in ('Quokka', 'Marmoset', 'Ocelot', 'Tapir', 'zebra'):
+            self.assertNotIn(secret, text)
+        got = [(r['component'], r['event']) for r in self.log()]
+        for want in (('runner', 'tick_start'), ('consolidate', 'action'), ('audit', 'result'),
+                     ('runner', 'run_end'), ('runner', 'tick_end'), ('consolidate', 'end'), ('hook', 'prompt'),
+                     ('mcp', 'tool_call')):
+            self.assertIn(want, got)
+        acts = [(r['symbol'], r['obs'], r.get('lesson')) for r in self.log() if r['event'] == 'action']
+        self.assertEqual(acts, [('+', 'B1', 1), ('~', 'B2', 1)])
+        self.assertEqual({r.get('run') for r in self.log() if r['component'] in ('consolidate', 'audit')}, {1, None})
+
+    def show(self, **kw):
+        out = io.StringIO()
+        logs.show(out, **kw)
+        return out.getvalue().splitlines()
+
+    def test_logs_command_filters(self):
+        os.makedirs(os.path.join(self.home, 'logs'))
+        with open(logs.path(), 'w') as f:
+            f.write(json.dumps({'ts': '2026-01-01T00:00:00.000Z', 'level': 'error', 'component': 'runner',
+                                'event': 'ancient', 'pid': 1}) + '\ntorn{\n')
+        logs.get('runner').info('tick_start')
+        logs.set_run(4)
+        logs.get('runner').warn('usage', session=80)
+        logs.get('llm').error('call', ok=False)
+        logs.set_run(None)
+        logs.get('hook').info('prompt', ms=2.5)
+        event = lambda lines: [line.split()[4] for line in lines]
+        self.assertEqual(event(self.show()), ['ancient', 'tick_start', 'usage', 'call', 'prompt'])
+        self.assertEqual(event(self.show(n=2)), ['call', 'prompt'])
+        self.assertEqual(event(self.show(run=4)), ['usage', 'call'])
+        self.assertIn('usage run=4 session=80', self.show(run=4)[0])
+        self.assertEqual(event(self.show(level='warn')), ['ancient', 'usage', 'call'])
+        self.assertEqual(event(self.show(component='hook')), ['prompt'])
+        self.assertEqual(event(self.show(since_spec='1h')), ['tick_start', 'usage', 'call', 'prompt'])
+        self.assertEqual(json.loads(self.show(as_json=True)[-1])['ms'], 2.5)
+        with self.assertRaises(ValueError):
+            logs.show(io.StringIO(), since_spec='yesterday')
+        root = os.path.join(os.path.dirname(__file__), '..')
+        r = subprocess.run([sys.executable, '-m', 'hone', 'logs', '--level', 'error', '--json'], cwd=root,
+                           capture_output=True, text=True, env=dict(os.environ), timeout=60)
+        self.assertEqual([json.loads(line)['event'] for line in r.stdout.splitlines()], ['ancient', 'call'])
+
+    def test_follow_reads_every_rotated_file_in_order(self):
+        import signal
+        os.environ.update(HONE_LOG_MAX_BYTES='400', HONE_LOG_KEEP='100')
+        logs.get('runner').info('ready')
+        root = os.path.join(os.path.dirname(__file__), '..')
+        fol = subprocess.Popen([sys.executable, '-u', '-m', 'hone', 'logs', '-f', '-n', '1', '--component', 'runner'],
+                               cwd=root, stdout=subprocess.PIPE, text=True, env=dict(os.environ))
+        try:
+            self.assertIn('ready', fol.stdout.readline())          # past its first read: from here on, it follows
+            for i in range(12):                                     # several rotations within one poll
+                logs.get('runner').info('burst', i=i, pad='x' * 100)
+                logs.get('hook').info('prompt', ms=1.0)
+            time.sleep(1.2)
+        finally:
+            fol.send_signal(signal.SIGINT)
+            out = fol.communicate(timeout=30)[0]
+        self.assertEqual([line.split()[5] for line in out.splitlines()], ['i=%d' % i for i in range(12)])
+        self.assertEqual(fol.returncode, 0)
+
+    def test_doctor_fails_on_a_planted_error_and_passes_when_healthy(self):
+        loaded = lambda label: ('not running', '0')
+        out = io.StringIO()
+        self.assertEqual(doctor.main(out, launchd_fn=loaded), 1)
+        self.assertIn('FAIL store: none', out.getvalue())
+        con = store.connect()
+        OPEN.append(con)
+        log = logs.get('runner')
+        log.info('tick_end', status='nothing pending', ms=3.0)
+        logs.get('hook').info('prompt', ms=40.0, lessons=[])
+        logs.get('llm').info('call', step='audit', ok=True, input_tokens=1200, output_tokens=5, cost_usd=0.5)
+        out = io.StringIO()
+        self.assertEqual(doctor.main(out, launchd_fn=loaded), 0, out.getvalue())
+        self.assertNotRegex(out.getvalue(), r'(?m)^(FAIL|WARN)')
+        self.assertIn('LLM calls (24 h): 1, 0 failed, 0 hit the usage limit; tokens in 1,200', out.getvalue())
+        try:
+            1 / 0
+        except ZeroDivisionError:
+            log.exception('tick_failed')
+        out = io.StringIO()
+        self.assertEqual(doctor.main(out, launchd_fn=loaded), 1)
+        self.assertIn('FAIL last tick: failed 0 min ago (ZeroDivisionError: division by zero)', out.getvalue())
+        log.info('tick_end', status='done')
+        out = io.StringIO()
+        self.assertEqual(doctor.main(out, launchd_fn=loaded), 0, 'a later good tick clears it; the error stays a WARN')
+        self.assertIn('WARN last error: 0 min ago, runner tick_failed', out.getvalue())
+        if sys.platform == 'darwin':
+            self.assertEqual(doctor.main(io.StringIO(), launchd_fn=lambda label: ('not running', '1')), 1)
+        with open(runner.halt_path(), 'w') as f:
+            f.write('quality halt: 4 of 6 sampled changes judged wrong (run 7)\n')
+        root = os.path.join(os.path.dirname(__file__), '..')
+        r = subprocess.run([sys.executable, '-m', 'hone', 'doctor'], cwd=root, capture_output=True, text=True,
+                           env=dict(os.environ), timeout=60)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('FAIL halted: quality halt: 4 of 6', r.stdout)
 
 
 try:

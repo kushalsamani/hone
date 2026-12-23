@@ -11,7 +11,8 @@ import json
 import os
 import time
 
-from .llm import LLMError, LimitReached, extract_json
+from . import logs
+from .llm import BadReply, LLMError, LimitReached, extract_json
 from .store import now, utc
 
 OUTCOMES = ('followed', 'not_applicable', 'ignored', 'violated')
@@ -21,6 +22,7 @@ STRONG_MODEL = 'sonnet'
 CHEAP_MODEL = 'claude-haiku-5-5'
 AGREEMENT = 0.95
 MIN_ITEMS = 20         # agreement on a handful of items says nothing
+LOG = logs.get('outcomes')
 
 PROMPT = """A coding agent was shown the LESSONS below during a work session. The TRANSCRIPT is what happened from
 the prompt the first lesson was shown for: user and assistant text, and the names of the tools the assistant used
@@ -88,7 +90,7 @@ def classify(llm, lessons, text):
     parsed = extract_json(reply)
     verdicts = parsed.get('verdicts') if isinstance(parsed, dict) else None
     if not isinstance(verdicts, list):
-        raise LLMError('outcome reply was not {"verdicts": [...]}: %r' % (reply or '')[:200])
+        raise BadReply('outcome reply was not {"verdicts": [...]}', reply)
     shown, out = {lid for lid, _ in lessons}, {}
     for v in verdicts:
         if isinstance(v, dict) and v.get('lesson') in shown and v.get('outcome') in OUTCOMES:
@@ -105,10 +107,13 @@ def mark_violated(con, lesson_ids, obs):
         ts = utc(obs['ts'])
     except ValueError:
         return
-    con.execute("UPDATE lesson_uses SET outcome = 'violated', outcome_ts = ?, outcome_reason = ?, outcome_model = "
-                "'signal' WHERE session_id = ? AND lesson_id IN (%s) AND ts < ? AND outcome IS NOT 'violated'"
-                % ','.join('?' * len(lesson_ids)),
-                [now(), 'recorded again in this session (%s)' % obs['source_ref'], obs['session'], *lesson_ids, ts])
+    n = con.execute("UPDATE lesson_uses SET outcome = 'violated', outcome_ts = ?, outcome_reason = ?, outcome_model = "
+                    "'signal' WHERE session_id = ? AND lesson_id IN (%s) AND ts < ? AND outcome IS NOT 'violated'"
+                    % ','.join('?' * len(lesson_ids)),
+                    [now(), 'recorded again in this session (%s)' % obs['source_ref'], obs['session'], *lesson_ids,
+                     ts]).rowcount
+    if n:
+        LOG.info('signal', session=obs['session'], lessons=list(lesson_ids), obs=obs['source_ref'], uses=n)
 
 
 def _lessons(uses):
@@ -130,7 +135,7 @@ def run(con, llm, model, sessions=None, max_calls=None, log=print, record=True):
     """Judge the unjudged uses of each quiet session (default: all due), one call per session. A use the model did
     not answer for stays unjudged and is retried next time."""
     s = {'sessions': 0, 'judged': 0, 'llm_calls': 0, 'cost_usd': 0.0, 'status': 'ok', 'note': ''}
-    started = now()
+    started, t0 = now(), time.monotonic()
     for sid, path in (due(con) if sessions is None else sessions).items():
         if max_calls is not None and s['llm_calls'] >= max_calls:
             s['status'], s['note'] = 'stopped', 'max_calls reached'
@@ -149,6 +154,7 @@ def run(con, llm, model, sessions=None, max_calls=None, log=print, record=True):
         except LLMError as e:          # one bad reply must not stall every session after it
             s['status'], s['note'] = 'failed', str(e)[:200]
             log('? %s %s' % (sid[:8], s['note']))
+            LOG.warn('session_failed', session=sid, **logs.err(e))
             continue
         s['cost_usd'] += cost
         s['sessions'] += 1
@@ -157,10 +163,14 @@ def run(con, llm, model, sessions=None, max_calls=None, log=print, record=True):
                         'WHERE id = ?', rows)
         s['judged'] += len(rows)
         log('%s %s' % (sid[:8], ', '.join('L%d %s' % (lid, v[0]) for lid, v in sorted(verdicts.items()))))
+        LOG.info('judged', session=sid, uses=len(rows), verdicts={'L%d' % lid: v[0] for lid, v in verdicts.items()})
     if record and s['llm_calls']:
         con.execute('INSERT INTO runs (ts, kind, observations, llm_calls, cost_usd, status, note, started, ended) '
                     'VALUES (?,?,?,?,?,?,?,?,?)', (now(), 'outcomes', 0, s['llm_calls'], s['cost_usd'], s['status'],
                                                    '%d uses judged; %s' % (s['judged'], s['note']), started, now()))
+    LOG.log('warn' if s['status'] in ('failed', 'limited') else 'info', 'end', status=s['status'], model=model,
+            sessions=s['sessions'], judged=s['judged'], calls=s['llm_calls'], cost_usd=round(s['cost_usd'], 4),
+            ms=logs.ms(t0))
     return s
 
 
@@ -195,4 +205,5 @@ def validate(con, strong, cheap, n=100, log=print):
     if switched:
         from .runner import save_config
         save_config(outcome_model=CHEAP_MODEL)
+    LOG.info('validate', agree=agree, total=total, switched=switched, cost_usd=round(cost, 4))
     return {'agree': agree, 'total': total, 'cost_usd': cost, 'switched': switched}

@@ -8,9 +8,11 @@ proposed for retirement: the user decides. Retired lessons stay in the store and
 """
 from datetime import datetime, timedelta, timezone
 
+from . import logs
 from .store import now
 
 STALE_DAYS = 90
+LOG = logs.get('forget')
 
 
 def plan(con, max_active, at=None):
@@ -51,4 +53,5 @@ def run(con, max_active, log=print, at=None):
         raise
     log('forget: %s; lessons %s; rules %s' % (note, ' '.join('L%d' % i for i in p['stale'] + p['weakest']) or '-',
                                               ' '.join('P%d' % i for i in p['rules']) or '-'))
+    LOG.info('end', stale=p['stale'], weakest=p['weakest'], rules=p['rules'])
     return p

@@ -12,10 +12,11 @@ import json
 import os
 import re
 import shutil
+import time
 from datetime import datetime
 
-from . import outcomes, retrieve
-from .llm import LLMError, LimitReached, extract_json
+from . import logs, outcomes, retrieve
+from .llm import BadReply, LLMError, LimitReached, extract_json
 from .store import home, now
 
 TOOL_FIELDS = {'Bash': ('command',), 'Edit': ('file_path', 'old_string', 'new_string'), 'MultiEdit': ('file_path',),
@@ -30,6 +31,7 @@ NOTE_TOKENS = 300      # all notes together, shown at every session start
 NESTED = re.compile(r'\([^()]*[*+][^()]*\)[*+{]')    # (a+)+ and the like: catastrophic backtracking
 MARKER = '.hone-promotion'
 SOURCE_CHARS = 400
+LOG = logs.get('promote')
 
 PROMPT = """A coding agent keeps needing the LESSON below. Turn it into one durable form, so it no longer has to be
 repeated in the agent's context. Choose exactly one:
@@ -77,7 +79,7 @@ def draft(llm, lesson, sources):
     reply, cost = llm(build_prompt(lesson, sources))
     d = extract_json(reply)
     if not isinstance(d, dict) or d.get('form') not in FORMS:
-        raise LLMError('draft reply was not {"form": ..., "payload": ...}: %r' % (reply or '')[:200])
+        raise BadReply('draft reply was not {"form": ..., "payload": ...}', reply)
     return d['form'], d.get('payload'), str(d.get('why') or '')[:200], cost or 0.0
 
 
@@ -170,6 +172,7 @@ def review(con, llm, cap, log=print):
     """Draft proposals for the strongest candidates, at most `cap` waiting for an answer at any time, so unanswered
     ones never pile up. A draft the code rejects is recorded as rejected and its lesson is not asked about again."""
     s = {'proposed': 0, 'dropped': 0, 'llm_calls': 0, 'cost_usd': 0.0, 'status': 'ok', 'note': ''}
+    t0 = time.monotonic()
     room = cap - len(pending(con))
     for lesson in candidates(con) if room > 0 else []:
         if s['proposed'] >= room or s['llm_calls'] >= 2 * cap:
@@ -184,6 +187,7 @@ def review(con, llm, cap, log=print):
             break
         except LLMError as e:          # asked again at the next review
             log('? L%d %s' % (lesson['id'], str(e)[:200]))
+            LOG.warn('draft_failed', lesson=lesson['id'], **logs.err(e))
             continue
         s['cost_usd'] += cost
         status, counts, reason = 'proposed', None, why
@@ -201,6 +205,8 @@ def review(con, llm, cap, log=print):
                                                        json.dumps(counts), status, now(),
                                                        now() if status == 'rejected' else None, reason)).lastrowid
         s['proposed' if status == 'proposed' else 'dropped'] += 1
+        LOG.info(status if status == 'proposed' else 'dropped', promotion=pid, lesson=lesson['id'], form=form,
+                 problem=reason[:logs.ERROR_CHARS] if status == 'rejected' else None, replay=counts)
         log('%s P%d L%d %s %s%s' % ('+' if status == 'proposed' else '-', pid, lesson['id'], form, reason[:140],
                                     ' %s' % counts if counts else ''))
     if s['llm_calls']:
@@ -209,6 +215,8 @@ def review(con, llm, cap, log=print):
                                                  '%d proposed, %d dropped' % (s['proposed'], s['dropped']), now(), now()))
     if pending(con):
         write_summary(con)
+    LOG.log('warn' if s['status'] == 'limited' else 'info', 'end', status=s['status'], proposed=s['proposed'],
+            dropped=s['dropped'], calls=s['llm_calls'], cost_usd=round(s['cost_usd'], 4), ms=logs.ms(t0))
     return s
 
 
@@ -306,6 +314,7 @@ def approve(con, ref):
                 (now(), path, p['id']))
     con.execute("UPDATE lessons SET status = 'promoted', updated_at = ? WHERE id = ?", (now(), p['lesson_id']))
     con.execute('COMMIT')
+    LOG.info('approved', promotion=p['id'], lesson=p['lesson_id'], form=p['form'])
     return 'P%d installed: %s%s' % (p['id'], describe(p), ' at %s' % path if path else '')
 
 
@@ -318,6 +327,7 @@ def reject(con, ref):
     con.execute('UPDATE promotions SET status = ?, decided = ?, reason = ? WHERE id = ?',
                 ('installed' if keep else 'rejected', now(), 'kept by the user' if keep else 'rejected by the user',
                  p['id']))
+    LOG.info('kept' if keep else 'rejected', promotion=p['id'], lesson=p['lesson_id'], form=p['form'])
     return 'P%d %s' % (p['id'], 'kept' if keep else 'rejected; its lesson will not be proposed again')
 
 
@@ -333,4 +343,5 @@ def retire(con, ref):
     con.execute("UPDATE lessons SET status = 'active', updated_at = ? WHERE id = ? AND status = 'promoted'",
                 (now(), p['lesson_id']))
     con.execute('COMMIT')
+    LOG.info('retired', promotion=p['id'], lesson=p['lesson_id'], form=p['form'])
     return 'P%d retired; L%d is active again' % (p['id'], p['lesson_id'])

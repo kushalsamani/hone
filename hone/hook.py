@@ -10,18 +10,23 @@
 Claude Code runs it on every UserPromptSubmit (https://code.claude.com/docs/en/hooks.md). The hook's JSON arrives on
 stdin; what it prints as hookSpecificOutput.additionalContext is added to the agent's context beside the prompt.
 It must never get in the way of a prompt: any failure prints nothing and exits 0, HONE_OFF=1 turns it off, and the only
-thing it writes is one lesson_uses row per lesson (or notice) shown, so `hone outcomes` can later judge the lessons.
+thing it writes to the store is one lesson_uses row per lesson (or notice) shown, so `hone outcomes` can later judge
+the lessons.
 
 A lesson shown unasked costs context on every prompt, so the bar is high: close in meaning when embeddings are
 installed, else at least two shared content words. One shared word ("today") is never enough.
 While learning is halted, the first prompt of each session also tells the agent (not the user) how to clear it, and
 while promotions wait for the user's yes, it tells the agent to ask in one short message.
+
+Every invocation leaves one record in the structured log (hone/logs.py): the hook, how long it took and what it did
+(ids and counts, never prompt or lesson text), or an error record with the exception's class and message.
 """
 import json
 import os
 import sys
+import time
 
-from . import embed, promote, retrieve, runner, store
+from . import embed, logs, promote, retrieve, runner, store
 
 MAX_LESSONS = 3
 MIN_WORDS = 4
@@ -29,6 +34,7 @@ MIN_SIM = 0.62
 MIN_TERMS = 2
 HEADER = 'hone lessons (from past work; apply if relevant):'
 CHECKOUT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+LOG = logs.get('hook')
 
 
 def matches(con, prompt):
@@ -104,6 +110,8 @@ def prompt_hook(stdin, stdout):
     if lines:
         json.dump({'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit',
                                           'additionalContext': '\n'.join(lines)}}, stdout)
+    return {'session': session_id, 'prompt_chars': len(prompt), 'lessons': [r['id'] for r in rows],
+            'halt_notice': bool(notice), 'promote_notice': bool(ask)}
 
 
 def tool_hook(stdin, stdout):
@@ -123,6 +131,7 @@ def tool_hook(stdin, stdout):
     if hits:                   # no permissionDecision: the call goes through the normal permission flow, untouched
         json.dump({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'additionalContext': '\n'.join(
             'hone rule P%d (from past work): %s' % h for h in hits)}}, stdout)
+    return {'tool': data.get('tool_name'), 'rules': [i for i, _ in hits]}
 
 
 def session_hook(stdin, stdout):
@@ -144,12 +153,18 @@ def session_hook(stdin, stdout):
     if lines:
         json.dump({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': '\n'.join(
             ['hone notes (standing, from past work):'] + lines)}}, stdout)
+    return {'notes': len(lines)}
 
 
 def main(stdin=None, stdout=None, event='prompt'):
-    """Fail open: whatever goes wrong, the prompt, tool call or session goes ahead without hone."""
+    """Fail open: whatever goes wrong, the prompt, tool call or session goes ahead without hone. One log record per
+    invocation (none while hone is off or has no store): what the hook did, or the error it swallowed."""
+    t0 = time.monotonic()
     try:
-        {'prompt': prompt_hook, 'tool': tool_hook, 'session': session_hook}[event](stdin or sys.stdin,
-                                                                                   stdout or sys.stdout)
-    except Exception:
-        pass
+        did = {'prompt': prompt_hook, 'tool': tool_hook, 'session': session_hook}[event](stdin or sys.stdin,
+                                                                                         stdout or sys.stdout)
+    except Exception as e:
+        LOG.error(event, ms=logs.ms(t0), **logs.err(e))
+        return
+    if did:
+        LOG.info(event, ms=logs.ms(t0), **did)
