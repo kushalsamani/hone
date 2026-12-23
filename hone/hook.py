@@ -83,6 +83,8 @@ def halt_notice(con, session_id):
 
 def promote_notice(con, session_id):
     """One line for the agent while promotions wait for the user, unless this session was already told; else None."""
+    if runner.config().get('review_paused'):
+        return None
     if con.execute("SELECT 1 FROM lesson_uses WHERE session_id = ? AND surface = 'promote'", (session_id,)).fetchone():
         return None
     return promote.notice(con)

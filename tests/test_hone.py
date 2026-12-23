@@ -903,6 +903,20 @@ class ScheduleTest(unittest.TestCase):
         needed(con, 'another lesson')
         self.assertEqual(self.tick(con, 15), 'nothing pending', 'once a day')
 
+    def test_paused_review_neither_drafts_nor_asks(self):
+        con = fresh()
+        needed(con, 'Keep PR descriptions short')
+        self.cfg['review_paused'] = True
+        self.assertEqual(self.tick(con, 12, llm=drafts(NOTE)), 'nothing pending', 'no review while paused')
+        self.assertIsNone(store.get_meta(con, 'review_last'), 'still due once unpaused')
+        self.cfg['review_paused'] = False
+        self.assertEqual(self.tick(con, 13, llm=drafts(NOTE)), 'review ok (1 proposed, 0 dropped, 1 calls)')
+        with open(os.path.join(os.environ['HONE_HOME'], 'config.json'), 'w') as f:
+            json.dump({'review_paused': True}, f)
+        self.assertIsNone(hook.promote_notice(con, 'S1'), 'the agent is not told to ask')
+        os.remove(os.path.join(os.environ['HONE_HOME'], 'config.json'))
+        self.assertIn('wait for the user', hook.promote_notice(con, 'S1'))
+
     def test_forgetting_runs_once_a_day_after_other_work(self):
         con = fresh()
         made = lambda text, days: con.execute("INSERT INTO lesson_history (lesson_id, effect, new_text, ts) VALUES "

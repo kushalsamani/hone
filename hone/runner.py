@@ -44,6 +44,7 @@ DEFAULTS = {
     'outcome_model': 'sonnet',         # `hone validate outcomes` may switch it to Haiku
     'promote_model': 'sonnet',         # drafts a durable form for a lesson: judgment, so the stronger model
     'review_cap': 3,                   # promotions waiting for the user's answer, at most
+    'review_paused': False,            # true: no daily review and no asking, e.g. while a backlog is consolidated
     'max_active_lessons': 4000,
     'import_recall': True,
     'recall_db': '~/.claude-tools/recall/recall.db',
@@ -191,6 +192,8 @@ def over_logged(cfg, u, event, **fields):
 
 def review_tick(con, cfg, usage_fn, t, review_llm, log):
     """The daily promotion review, when due. Returns a status string when it worked or was deferred, else None."""
+    if cfg.get('review_paused'):
+        return None
     if not (store.get_meta(con, 'review_due') or (t.strftime('%H:%M') >= REVIEW_AT and
                                                   store.get_meta(con, 'review_last') != t.date().isoformat())):
         return None

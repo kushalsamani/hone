@@ -111,6 +111,7 @@ learning costs. Usage is shared with your own work, so the same window holds bot
 | `audit_max_wrong` | 0.10 | |
 | `consolidate_model` / `audit_model` / `outcome_model` | `sonnet` | judgment stays on the stronger model; `hone validate outcomes` may switch `outcome_model` to Haiku |
 | `promote_model` / `review_cap` | `sonnet` / 3 | drafts promotions; at most this many wait for your answer at once |
+| `review_paused` | `false` | `true`: no daily review and no asking (agents are not told), e.g. while a backlog is consolidated |
 | `max_active_lessons` | 4000 | above it, forgetting retires the weakest |
 | `import_recall`, `recall_db`, `recall_kinds` | on, `~/.claude-tools/recall/recall.db`, `gotcha,feedback` | |
 | `launchd_label` | `local.hone.run` | the job `hone doctor` checks: the `LABEL` you installed with |
