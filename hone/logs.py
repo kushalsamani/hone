@@ -112,7 +112,10 @@ def write(level, component, event, fields):
         try:
             fd = os.open(p, flags, 0o600)
         except FileNotFoundError:
-            os.mkdir(os.path.dirname(p))       # never HONE_HOME itself: a hook must not create a store
+            try:
+                os.mkdir(os.path.dirname(p))   # never HONE_HOME itself: a hook must not create a store
+            except FileExistsError:            # another process made it first; its record and ours both count
+                pass
             fd = os.open(p, flags, 0o600)
         try:
             os.write(fd, line)
