@@ -349,6 +349,11 @@ class RunnerTest(unittest.TestCase):
         self.assertIn('week', runner.over(runner.DEFAULTS, {'session': 10, 'weekly': 50}))
         self.assertEqual(runner.over(runner.DEFAULTS, None), 'plan usage unreadable')
 
+    def test_judge_sees_the_paths_consolidation_saw(self):
+        o = {'text': 'Confirm JAVA_HOME before trusting tests', 'detail': None, 'paths': '/opt/homebrew/opt/openjdk@21'}
+        self.assertIn('Paths: /opt/homebrew/opt/openjdk@21', audit._source(o))
+        self.assertNotIn('Paths', audit._source(dict(o, paths=None)))
+
     def test_tick_consolidates_audits_and_pauses(self):
         con = fresh()
         for i in range(4):

@@ -37,10 +37,13 @@ Reply with JSON only: {"verdicts": [{"item": 1, "ok": true, "reason": "under 15 
 
 
 def _source(o):
+    """The observation as consolidation saw it: text, detail and paths, so what the lesson took from them counts."""
     s = o['text']
     d = (o['detail'] or '').strip()
     if d and d != s:
         s += '\n  Detail: ' + d[:DETAIL_CHARS]
+    if o['paths']:
+        s += '\n  Paths: ' + o['paths'][:200]
     return s
 
 
