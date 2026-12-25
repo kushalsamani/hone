@@ -31,10 +31,11 @@ PROMPT = """Each lesson below was learned while working with a coding agent. Dec
 - project: it only makes sense in one codebase or deployment. That codebase's own files, classes, tables, endpoints,
   services, data, environments, people or conventions are the point of the lesson, not just examples.
 
-For a project lesson, name the project. Known projects: %s. The hints say which folders the lesson's sources were
-recorded in, the workstream and the paths: use them, but trust the lesson's text when they disagree. Name a project
-outside the list only when the text makes it plain. When a lesson is project-specific but you cannot tell which
-project, use "unknown".
+For a project lesson, name the project. A project is a repository, never a feature, page, agent, module, service or
+workstream inside one: a lesson about such a part belongs to the repository it lives in. Known projects: %s. The hints
+say which folders the lesson's sources were recorded in, the workstream and the paths: use them, but trust the lesson's
+text when they disagree. Name a project outside the list only when the text makes plain it is a different repository.
+When a lesson is project-specific but you cannot tell which project, use "unknown".
 
 Answer with JSON only: {"lessons": [{"id": <lesson id>, "applies": "general" or "project", "project": "<name>" or null}]}
 
