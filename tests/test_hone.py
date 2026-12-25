@@ -799,6 +799,13 @@ class PromoteTest(unittest.TestCase):
         self.assertEqual(store.get_lesson(self.con, 1)['status'], 'active')
         self.assertEqual(promote.candidates(self.con), [], 'a lesson is proposed once')
 
+    def test_a_project_skill_names_its_project(self):
+        pid = self.propose(SKILL)
+        self.con.execute("UPDATE lessons SET applies = 'project', project = 'sor-phoenix' WHERE id = 1")
+        promote.approve(self.con, pid)
+        with open(os.path.join(self.claude, 'skills', 'hone-verify-jar-contents', 'SKILL.md')) as f:
+            self.assertIn('description: "In sor-phoenix: Use after a rebuild: check the jar"', f.read())
+
     def test_never_overwrites_a_directory_hone_did_not_write(self):
         pid = self.propose(SKILL)
         d = os.path.join(self.claude, 'skills', 'hone-verify-jar-contents')

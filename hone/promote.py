@@ -271,8 +271,12 @@ def _ours(path, pid):
         return False
 
 
-def install_skill(pid, p):
+def install_skill(pid, p, project=None):
+    """Skills are global (a repository's .claude/ could carry the data into a commit), so one project's skill says
+    which project it is for in its description."""
     d = os.path.join(skills_dir(), 'hone-' + slug(p['name']))
+    if project and not p['description'].startswith('In %s' % project):
+        p = dict(p, description='In %s: %s' % (project, p['description']))
     if os.path.exists(d) and not _ours(d, pid):
         raise ValueError('%s already exists and hone did not write it for P%d; nothing installed' % (d, pid))
     os.makedirs(d, exist_ok=True)
@@ -308,7 +312,8 @@ def approve(con, ref):
     payload = json.loads(p['payload'])
     if p['form'] == 'note' and note_tokens(con) + retrieve.tokens(payload['text']) > NOTE_TOKENS:
         raise ValueError('standing notes are full (about %d tokens); retire one first' % NOTE_TOKENS)
-    path = install_skill(p['id'], payload) if p['form'] == 'skill' else None
+    owner = con.execute("SELECT project FROM lessons WHERE id = ? AND applies = 'project'", (p['lesson_id'],)).fetchone()
+    path = install_skill(p['id'], payload, owner and owner[0]) if p['form'] == 'skill' else None
     con.execute('BEGIN IMMEDIATE')
     con.execute("UPDATE promotions SET status = 'installed', decided = ?, installed_path = ? WHERE id = ?",
                 (now(), path, p['id']))
