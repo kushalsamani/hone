@@ -155,7 +155,15 @@ def db_path():
 RUN_COLUMNS = {'started': 'TEXT', 'ended': 'TEXT', 'session_start': 'INTEGER', 'session_end': 'INTEGER',
                'weekly_start': 'INTEGER', 'weekly_end': 'INTEGER'}
 # Columns added after a table first shipped; an older store gets them on connect.
-ADDED_COLUMNS = {'runs': RUN_COLUMNS, 'observations': {'session': 'TEXT'}}
+ADDED_COLUMNS = {'runs': RUN_COLUMNS, 'observations': {'session': 'TEXT'},
+                 # general | project, NULL until sorted (hone/projects.py); the project's name, NULL when unknown
+                 'lessons': {'applies': 'TEXT', 'project': 'TEXT', 'sorted_at': 'TEXT'}}
+# A rewritten lesson is sorted again: what it is about may have changed. Created after the columns it reads.
+LATE_SCHEMA = """
+CREATE TRIGGER IF NOT EXISTS lessons_resort AFTER UPDATE OF text ON lessons WHEN new.text IS NOT old.text BEGIN
+  UPDATE lessons SET applies = NULL, sorted_at = NULL WHERE id = new.id;
+END;
+"""
 
 
 def inside_git_repo(path):
@@ -188,6 +196,7 @@ def connect(path=None, timeout=10):
         for col, typ in cols.items():
             if col not in have:
                 con.execute('ALTER TABLE %s ADD COLUMN %s %s' % (table, col, typ))
+    con.executescript(LATE_SCHEMA)
     return con
 
 

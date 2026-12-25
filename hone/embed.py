@@ -58,8 +58,9 @@ def sync(con):
     return len(rows)
 
 
-def search_many(con, qvecs, k=10, min_sim=MIN_SIM):
-    """For each query vector, the ids of the k most similar active lessons above min_sim, best first."""
+def search_many(con, qvecs, k=10, min_sim=MIN_SIM, scores=False):
+    """For each query vector, the ids of the k most similar active lessons above min_sim, best first
+    (with scores=True, (id, similarity) pairs)."""
     import numpy as np
     rows = con.execute("SELECT v.lesson_id, v.vec FROM lesson_vectors v JOIN lessons l ON l.id = v.lesson_id "
                        "WHERE l.status = 'active' AND v.model = ?", (MODEL,)).fetchall()
@@ -70,5 +71,5 @@ def search_many(con, qvecs, k=10, min_sim=MIN_SIM):
     out = []
     for sims in np.asarray(qvecs, dtype=np.float32) @ mat.T:
         order = np.argsort(-sims)[:k]
-        out.append([ids[i] for i in order if sims[i] >= min_sim])
+        out.append([(ids[i], float(sims[i])) if scores else ids[i] for i in order if sims[i] >= min_sim])
     return out

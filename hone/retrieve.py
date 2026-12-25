@@ -2,11 +2,12 @@
 
 Two ranked lists are fused by reciprocal rank (k=60): a BM25 keyword match on the task and paths, and the
 best-supported lessons in the current scope. Fused scores are then nudged by recency and by how many observations
-back the lesson, and lessons are added in order until the budget is spent.
+back the lesson, raised for the project being worked in and lowered for another project's (hone/projects.py), and
+lessons are added in order until the budget is spent.
 """
 from datetime import date
 
-from . import embed
+from . import embed, projects
 from .store import day, fts_query
 
 RRF_K = 60
@@ -15,6 +16,8 @@ RECENCY_ALPHA = 0.2
 PROOF_ALPHA = 0.1
 PROOF_CAP = 10
 SCOPE_BOOST = 1.2
+HERE_BOOST = 1.2                  # a lesson of the project being worked in
+ELSEWHERE = 0.8                   # another project's lesson
 
 
 def rrf(*ranked_lists):
@@ -38,7 +41,7 @@ def tokens(text):
     return len(text) // 4 + 8
 
 
-def lessons_for(con, task='', paths=(), scope=None, budget=1000, depth=50, today=None):
+def lessons_for(con, task='', paths=(), scope=None, budget=1000, depth=50, today=None, here=None):
     keyword, strong = [], []
     q = fts_query(' '.join([task or ''] + list(paths or ())))
     if q:
@@ -69,6 +72,10 @@ def lessons_for(con, task='', paths=(), scope=None, budget=1000, depth=50, today
         s *= 1 + PROOF_ALPHA * (min(r['proof_count'], PROOF_CAP) / PROOF_CAP - 0.5)
         if scope and r['scope'] == scope:
             s *= SCOPE_BOOST
+        if projects.elsewhere(r, here):
+            s *= ELSEWHERE
+        elif r['applies'] == 'project':
+            s *= HERE_BOOST
         scored.append((s, r))
     scored.sort(key=lambda x: (-x[0], x[1]['id']))
     out, used = [], 0
@@ -81,5 +88,6 @@ def lessons_for(con, task='', paths=(), scope=None, budget=1000, depth=50, today
     return out
 
 
-def render(rows):
-    return '\n'.join('- [L%d x%d] %s' % (r['id'], r['proof_count'], r['text']) for r in rows)
+def render(rows, here=None):
+    return '\n'.join('- [L%d x%d%s] %s' % (r['id'], r['proof_count'], projects.label(r, here), r['text'])
+                     for r in rows)

@@ -24,7 +24,7 @@ import subprocess
 import time
 from datetime import datetime
 
-from . import audit, consolidate, dedup, embed, forget, llm, logs, outcomes, promote, sources, store
+from . import audit, consolidate, dedup, embed, forget, llm, logs, outcomes, projects, promote, sources, store
 
 LOG = logs.get('runner')
 
@@ -260,7 +260,7 @@ def _tick(con, cfg, usage_fn, consolidate_llm, audit_llm, now_fn, log, outcome_l
     reviewed = review_tick(con, cfg, usage_fn, t, review_llm, log)
     if reviewed:
         return reviewed
-    busy = consolidate.pending(con, 1) or dedup.pairs(con, limit=1)
+    busy = consolidate.pending(con, 1) or dedup.pairs(con, limit=1) or projects.unsorted(con, 1)
     due = {} if busy else outcomes.due(con)
     forgetting = not busy and not due and store.get_meta(con, 'forget_last') != t.date().isoformat() \
         and any(forget.plan(con, cfg['max_active_lessons']).values())
@@ -289,6 +289,7 @@ def _tick(con, cfg, usage_fn, consolidate_llm, audit_llm, now_fn, log, outcome_l
         return 'outcomes %s (%d sessions, %d uses judged, %d calls)' % (s['status'], s['sessions'], s['judged'],
                                                                          s['llm_calls'])
     dedup_llm = consolidate_llm or llm.backend(cfg['consolidate_model'], 'dedup')
+    sort_llm = consolidate_llm or llm.backend(cfg['consolidate_model'], 'projects')
     consolidate_llm = consolidate_llm or llm.backend(cfg['consolidate_model'], 'consolidate')
     audit_llm = audit_llm or llm.backend(cfg['audit_model'], 'audit')
     started = store.now()
@@ -305,8 +306,11 @@ def _tick(con, cfg, usage_fn, consolidate_llm, audit_llm, now_fn, log, outcome_l
             if consolidate.pending(con, 1):
                 s = consolidate.run(con, consolidate_llm, limit=step * cfg['batch_size'],
                                     batch_size=cfg['batch_size'], max_calls=step, record=False, log=log)
-            else:                      # backlog clear: merge near-duplicates, the only place lessons merge
+            elif dedup.pairs(con, limit=1):    # backlog clear: merge near-duplicates, the only place lessons merge
                 s = dedup.run(con, dedup_llm, max_calls=step, log=log)
+                s['observations'] = 0
+            else:                      # merged too: sort lessons into general and per-project (hone/projects.py)
+                s = projects.run(con, sort_llm, max_calls=step, log=log)
                 s['observations'] = 0
             embed.sync(con)
             chunk_calls += s['llm_calls']
@@ -316,7 +320,8 @@ def _tick(con, cfg, usage_fn, consolidate_llm, audit_llm, now_fn, log, outcome_l
             if s['status'] in ('limited', 'failed'):
                 status = '%s: %s' % (s['status'], s['note'])
                 break
-            if not consolidate.pending(con, 1) and (s['llm_calls'] == 0 or not dedup.pairs(con, limit=1)):
+            if not consolidate.pending(con, 1) and not dedup.pairs(con, limit=1) \
+                    and (s['llm_calls'] == 0 or not projects.unsorted(con, 1)):
                 status = 'done'
                 break
             if not hours_ok(cfg, now_fn()):

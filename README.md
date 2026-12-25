@@ -159,6 +159,28 @@ Two ranked lists, a BM25 match on the task and paths and the best-supported less
 reciprocal rank (k = 60), then nudged by recency (linear over a year, floor 0.1) and proof count, then filled to the
 token budget. Ended lessons are never shown, but `hone show` keeps them.
 
+## Per-project memory
+
+A project is the git repository a session works in, named by its folder; a worktree counts as its main repository.
+Every lesson is either **general** (it would help in any project) or belongs to **one project**. Once consolidation and
+dedup are idle, the runner has Sonnet sort the unsorted lessons, 20 per call, from their text and hints: the folders
+their observations were recorded in (read from the Claude Code transcripts), the recall workstream and the paths.
+A lesson about tools, git, testing or how you like to work is general even when it was learned in one project and names
+its files as examples; one whose point is a codebase's own classes, tables, endpoints or conventions belongs to it.
+Rewriting a lesson's text clears its sorting, so it is sorted again.
+
+What an agent is shown, given the folder it runs in:
+
+| lesson | prompt hook | label |
+|---|---|---|
+| general (or not sorted yet) | usual bar | `[L12]` |
+| this project's | usual bar, ranked first | `[L12, this project]` |
+| another project's | stronger match only (similarity 0.70, or three shared words) | `[L12, from ekg-sirion: check it fits here]` |
+
+Approved notes and rules of another project are left out; skills stay global. `hone lessons` and the MCP tool
+`lessons_for` take the folder (`--cwd` / `cwd`, default the current one), rank its project first and label the rest.
+`hone status` counts general and per-project lessons, and `hone show` says which a lesson is.
+
 ## Outcomes
 
 **What is injected.** `hone hook prompt` runs on Claude Code's `UserPromptSubmit` event. For a prompt of four words

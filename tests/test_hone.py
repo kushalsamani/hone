@@ -15,7 +15,7 @@ os.environ['HONE_EMBED'] = '0'   # tests never load the real model; EmbedTest in
 os.environ['HOME'] = tempfile.mkdtemp()   # a test without HONE_HOME must never log into the real ~/.hone
 
 from hone import (audit, consolidate, dedup, doctor, embed, forget, hook, llm, logs, mcp, outcomes,  # noqa: E402
-                  promote, retrieve, runner, sources, stats, store)
+                  projects, promote, retrieve, runner, sources, stats, store)
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from hone.llm import LLMError, LimitReached, extract_json  # noqa: E402
 
@@ -38,6 +38,10 @@ def obs(con, ref, text, ts, kind='gotcha', scope=None, paths=None):
     sources.add_observation(con, 'test', ref, kind, text, None, scope, paths, ts)
 
 
+class Raw(dict):
+    """A Scripted reply sent as this whole object, not under the key."""
+
+
 class Scripted:
     """Fake LLM: returns the queued replies in order and keeps every prompt it was sent."""
 
@@ -49,7 +53,7 @@ class Scripted:
         r = self.replies.pop(0)
         if isinstance(r, Exception):
             raise r
-        return json.dumps({self.key: r}), 0.01
+        return json.dumps(dict(r) if isinstance(r, Raw) else {self.key: r}), 0.01
 
 
 def quiet(*_):
@@ -61,9 +65,11 @@ def use(con, session, lesson_id, ts, outcome=None):
                 (ts, session, lesson_id, 'prompt', outcome))
 
 
-def lesson(con, text):
-    return con.execute('INSERT INTO lessons (text, kind, first_seen, last_seen, updated_at) VALUES (?,?,?,?,?)',
-                       (text, 'gotcha', '2026-12-01', '2026-12-01', '2026-12-01')).lastrowid
+def lesson(con, text, applies='general', project=None):
+    """A lesson already sorted (general unless told otherwise), so a tick has no sorting to do for it."""
+    return con.execute('INSERT INTO lessons (text, kind, first_seen, last_seen, updated_at, applies, project) '
+                       'VALUES (?,?,?,?,?,?,?)', (text, 'gotcha', '2026-12-01', '2026-12-01', '2026-12-01', applies,
+                                                  project)).lastrowid
 
 
 def turn(ts, kind, content, **extra):
@@ -82,9 +88,9 @@ def write_transcript(config_dir, session, turns, age_minutes=60):
     return p
 
 
-def run_hook(prompt, session='S1'):
+def run_hook(prompt, session='S1', cwd='/x'):
     out = io.StringIO()
-    hook.main(io.StringIO(json.dumps({'session_id': session, 'transcript_path': '/x/%s.jsonl' % session, 'cwd': '/x',
+    hook.main(io.StringIO(json.dumps({'session_id': session, 'transcript_path': '/x/%s.jsonl' % session, 'cwd': cwd,
                                       'hook_event_name': 'UserPromptSubmit', 'prompt': prompt})), out)
     return out.getvalue()
 
@@ -1079,7 +1085,8 @@ class LogsTest(unittest.TestCase):
         obs(con, 'B2', 'Quokkafact again: the zebra pipeline needs a second check', '2026-01-02')
         make = Scripted([{'fact': 1, 'new_lesson': 'Marmosetlesson: check the zebra pipeline before deploy'}],
                         [{'fact': 1, 'effects': [{'lesson': 1, 'effect': 'changes', 'why': 'Ocelotwhy',
-                                                  'new_text': 'Marmosetlesson: check the zebra pipeline twice'}]}])
+                                                  'new_text': 'Marmosetlesson: check the zebra pipeline twice'}]}],
+                        Raw(lessons=[{'id': 1, 'applies': 'general', 'project': None}]))
         judge = lambda p: (json.dumps({'verdicts': [{'item': n, 'ok': True, 'reason': 'Ocelotreason'}
                                                     for n in (1, 2)]}), 0.0)
         cfg = dict(runner.DEFAULTS, import_recall=False, hours='', chunk_calls=2, check_every_calls=1, batch_size=1)
@@ -1265,6 +1272,102 @@ class EmbedTest(unittest.TestCase):
         self.assertEqual(dedup.run(con, llm, min_sim=0.9, log=quiet)['merged'], 1)
         self.assertEqual(tuple(con.execute('SELECT outcome, outcome_model FROM lesson_uses').fetchone()),
                          ('violated', 'signal'))
+
+
+def repo(root, name):
+    """An empty git repository folder (just its .git directory) under root."""
+    os.makedirs(os.path.join(root, name, '.git', 'worktrees'))
+    return os.path.join(root, name)
+
+
+class ProjectsTest(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        os.environ['HONE_HOME'] = self.home
+        os.environ['CLAUDE_CONFIG_DIR'] = tempfile.mkdtemp()
+        self.root = tempfile.mkdtemp()
+
+    def tearDown(self):
+        os.environ.pop('HONE_HOME', None)
+        os.environ.pop('CLAUDE_CONFIG_DIR', None)
+
+    def test_a_project_is_the_git_repository_a_worktree_counts_as_its_main_one(self):
+        main = repo(self.root, 'sor-phoenix')
+        os.makedirs(os.path.join(main, 'backend', 'src'))
+        self.assertEqual(projects.of(os.path.join(main, 'backend', 'src')), 'sor-phoenix')
+        gitdir = os.path.join(main, '.git', 'worktrees', 'feat')
+        os.makedirs(gitdir)
+        with open(os.path.join(gitdir, 'commondir'), 'w') as f:
+            f.write('../..\n')
+        wt = os.path.join(self.root, 'nb', 'feat')
+        os.makedirs(wt)
+        with open(os.path.join(wt, '.git'), 'w') as f:
+            f.write('gitdir: %s\n' % gitdir)
+        self.assertEqual(projects.of(wt), 'sor-phoenix')
+        self.assertIsNone(projects.of(self.root), 'outside any repository')
+        self.assertEqual(projects.of('/gone/Phoneix SOR/sor-phoenix'), 'sor-phoenix', 'a moved folder: its last name')
+        self.assertIsNone(projects.of(None))
+
+    def test_sorting_maps_names_keeps_unknown_and_resorts_a_rewrite(self):
+        con = fresh()
+        lesson(con, 'Scope eval tables by run', applies='project', project='sor-phoenix')
+        for text in ('Rebase before pushing a shared branch', 'SqlGuard must reject OR scoping', 'Ask Dana first'):
+            lesson(con, text, applies=None)
+        model = Scripted(Raw(lessons=[{'id': 2, 'applies': 'general'},
+                                      {'id': 3, 'applies': 'project', 'project': 'SOR-Phoenix'},
+                                      {'id': 4, 'applies': 'project', 'project': 'unknown'},
+                                      {'id': 99, 'applies': 'general'}, {'id': 1, 'applies': 'maybe'}]))
+        s = projects.run(con, model, log=quiet)
+        self.assertEqual((s['status'], s['sorted'], s['general'], s['project'], s['llm_calls']), ('ok', 3, 1, 2, 1))
+        self.assertIn('Known projects: sor-phoenix.', model.prompts[0])
+        self.assertNotIn('LESSON 1:', model.prompts[0], 'only unsorted lessons are asked about')
+        got = [tuple(r) for r in con.execute('SELECT id, applies, project FROM lessons ORDER BY id')]
+        self.assertEqual(got, [(1, 'project', 'sor-phoenix'), (2, 'general', None), (3, 'project', 'sor-phoenix'),
+                               (4, 'project', None)])
+        con.execute("UPDATE lessons SET proof_count = 2 WHERE id = 3")
+        self.assertEqual(con.execute('SELECT applies FROM lessons WHERE id = 3').fetchone()[0], 'project')
+        con.execute("UPDATE lessons SET text = 'SqlGuard must reject OR and UNION scoping' WHERE id = 3")
+        self.assertIsNone(con.execute('SELECT applies FROM lessons WHERE id = 3').fetchone()[0], 'rewritten: sort again')
+        bad = projects.run(con, Scripted(Raw(lessons=[{'id': 3, 'applies': 'both'}])), log=quiet)
+        self.assertEqual((bad['status'], bad['sorted']), ('failed', 0), 'no usable answer: stop, do not loop')
+
+    def test_runner_sorts_once_consolidation_is_done(self):
+        con = fresh()
+        lesson(con, 'Rebase before pushing a shared branch', applies=None)
+        cfg = dict(runner.DEFAULTS, import_recall=False, hours='')
+        out = runner.tick(con, cfg, lambda: {'session': 0, 'weekly': 0},
+                          Scripted(Raw(lessons=[{'id': 1, 'applies': 'general'}])), Scripted(), log=quiet)
+        self.assertTrue(out.startswith('done'), out)
+        self.assertEqual(con.execute('SELECT applies FROM lessons').fetchone()[0], 'general')
+
+    def test_hook_keeps_memory_per_project_and_labels_what_it_borrows(self):
+        con = store.connect()
+        OPEN.append(con)
+        lesson(con, 'Run the docker compose health check before testing uploads')
+        lesson(con, 'Scope phoenix eval tables by pipeline run', applies='project', project='sor-phoenix')
+        lesson(con, 'Filter graph queries by tenant for phoenix eval', applies='project', project='ekg-sirion')
+        sor, ekg = repo(self.root, 'sor-phoenix'), repo(self.root, 'ekg-sirion')
+        ask = 'phoenix eval tables leak across runs'
+        lines = lambda out: json.loads(out)['hookSpecificOutput']['additionalContext'].splitlines()[1:]
+        self.assertEqual(lines(run_hook(ask, 'S1', cwd=sor)),
+                         ['- [L2, this project] Scope phoenix eval tables by pipeline run'],
+                         "ekg-sirion's lesson shares two words: not enough for another project's")
+        self.assertEqual(lines(run_hook(ask, 'S2', cwd=ekg)),
+                         ['- [L2, from sor-phoenix: check it fits here] Scope phoenix eval tables by pipeline run',
+                          '- [L3, this project] Filter graph queries by tenant for phoenix eval'])
+        self.assertEqual(lines(run_hook('why are the docker uploads failing', 'S3', cwd=sor)),
+                         ['- [L1] Run the docker compose health check before testing uploads'], 'general: no label')
+        con.execute("INSERT INTO promotions (lesson_id, form, payload, status, created) VALUES (?, 'note', ?, ?, 'x')",
+                    (2, json.dumps({'text': 'Phoenix tables are per run'}), promote.LIVE[0]))
+        con.execute("INSERT INTO promotions (lesson_id, form, payload, status, created) VALUES (?, 'note', ?, ?, 'x')",
+                    (1, json.dumps({'text': 'Check docker health first'}), promote.LIVE[0]))
+
+        def notes(cwd):
+            out = io.StringIO()
+            hook.main(io.StringIO(json.dumps({'session_id': 'S9', 'cwd': cwd})), out, event='session')
+            return json.loads(out.getvalue())['hookSpecificOutput']['additionalContext'].splitlines()[1:]
+        self.assertEqual(notes(sor), ['- Phoenix tables are per run', '- Check docker health first'])
+        self.assertEqual(notes(ekg), ['- Check docker health first'], "another project's note stays out")
 
 
 if __name__ == '__main__':

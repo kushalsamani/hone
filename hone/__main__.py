@@ -4,14 +4,14 @@
   hone import jsonl FILE [--source NAME]
   hone add TEXT [--kind K] [--scope S] [--paths P]
   hone consolidate [--limit N] [--batch N] [--max-calls N] [--model M] [--dry-run]
-  hone lessons [--task TEXT] [--paths P ...] [--scope S] [--budget TOKENS] [--json]
+  hone lessons [--task TEXT] [--paths P ...] [--scope S] [--cwd DIR] [--budget TOKENS] [--json]
   hone show L12
   hone stats
   hone run                 one scheduled tick (see runner.py); hone status; hone resume (clear a quality halt)
   hone embed               embed every lesson that has no vector yet
   hone hook prompt         Claude Code UserPromptSubmit hook: show matching lessons, log them (never fails a prompt)
   hone hook tool|session   PreToolUse / SessionStart hooks: installed rules' messages / standing notes (fail-open)
-  hone review              draft promotion proposals for lessons that keep being needed (calls an LLM)
+  hone review [--cap N]     draft promotion proposals for lessons that keep being needed (calls an LLM)
   hone promote list|show|approve|reject|retire [P4]     what waits for a yes, and the answers
   hone outcomes [--model M] [--max-calls N]     judge whether lessons shown in finished sessions helped
   hone validate outcomes [--n 100]              may Haiku judge outcomes? compares it with Sonnet on the same uses
@@ -23,7 +23,8 @@ import json
 import os
 import sys
 
-from . import consolidate, dedup, embed, hook, llm, logs, outcomes, promote, retrieve, runner, sources, stats, store
+from . import (consolidate, dedup, embed, hook, llm, logs, outcomes, projects, promote, retrieve, runner, sources, stats,
+               store)
 
 DEFAULT_RECALL_DB = '~/.claude-tools/recall/recall.db'
 LOG = logs.get('cli')
@@ -60,11 +61,12 @@ def cmd_consolidate(a, con):
 
 
 def cmd_lessons(a, con):
-    rows = retrieve.lessons_for(con, a.task or '', a.paths or (), a.scope, a.budget)
+    here = projects.of(a.cwd or os.getcwd())
+    rows = retrieve.lessons_for(con, a.task or '', a.paths or (), a.scope, a.budget, here=here)
     if a.json:
         print(json.dumps([{k: r[k] for k in r.keys()} for r in rows], indent=1))
     else:
-        print(retrieve.render(rows) or 'no lessons yet')
+        print(retrieve.render(rows, here) or 'no lessons yet')
 
 
 def cmd_show(a, con):
@@ -75,6 +77,8 @@ def cmd_show(a, con):
     print('L%d  %s  %s  confirmed %dx  %s..%s%s' % (l['id'], l['kind'], l['status'], l['proof_count'],
                                                    store.day(l['first_seen']), store.day(l['last_seen']),
                                                    '  scope: %s' % l['scope'] if l['scope'] else ''))
+    print('applies: %s' % ('not sorted yet' if not l['applies'] else 'general' if l['applies'] == 'general'
+                            else 'project %s' % (l['project'] or '(unknown)')))
     print(l['text'])
     print('\nsources:')
     for r in con.execute('SELECT s.effect, o.source, o.source_ref, o.ts, o.text FROM lesson_sources s JOIN observations o '
@@ -112,7 +116,7 @@ def cmd_validate(a, con):
 
 def cmd_review(a, con):
     cfg = runner.config()
-    s = promote.review(con, llm.backend(cfg['promote_model'], 'promote'), cfg['review_cap'])
+    s = promote.review(con, llm.backend(cfg['promote_model'], 'promote'), a.cap or cfg['review_cap'])
     print('%s: %d proposed, %d dropped, %d LLM calls, $%.2f reported. %s'
           % (s['status'], s['proposed'], s['dropped'], s['llm_calls'], s['cost_usd'], s['note']))
 
@@ -147,6 +151,13 @@ def cmd_status(a, con):
     print('pause at: session %s%%, week %s%%' % (cfg['session_pause_pct'], cfg['weekly_pause_pct']))
     print('meaning match: %s' % ('on (%s)' % embed.MODEL if embed.available() else 'off (keywords only)'))
     print('audits: %s' % runner.audit.summary(con))
+    by = dict(con.execute("SELECT COALESCE(applies, 'unsorted'), COUNT(*) FROM lessons WHERE status = 'active' "
+                          "GROUP BY 1").fetchall())
+    top = con.execute("SELECT COALESCE(project, '(unknown)'), COUNT(*) FROM lessons WHERE status = 'active' "
+                      "AND applies = 'project' GROUP BY 1 ORDER BY 2 DESC LIMIT 6").fetchall()
+    print('lessons: %d general, %d per project%s, %d not sorted yet' % (
+        by.get('general', 0), by.get('project', 0), ' (%s)' % ', '.join('%s %d' % tuple(r) for r in top) if top else '',
+        by.get('unsorted', 0)))
     for r in con.execute("SELECT * FROM runs WHERE kind = 'run' ORDER BY id DESC LIMIT 5"):
         print('  run %d %s..%s  %s obs  %s calls  session %s->%s%%  week %s->%s%%  %s'
               % (r['id'], (r['started'] or '')[5:16], (r['ended'] or '')[11:16], r['observations'], r['llm_calls'],
@@ -187,6 +198,7 @@ def main(argv=None):
     s.add_argument('--task')
     s.add_argument('--paths', nargs='*')
     s.add_argument('--scope')
+    s.add_argument('--cwd', help='the folder worked in (default: here); its project ranks first')
     s.add_argument('--budget', type=int, default=1000)
     s.add_argument('--json', action='store_true')
     s = sub.add_parser('show', help='one lesson with its sources and history')
@@ -203,7 +215,8 @@ def main(argv=None):
     s.add_argument('run', type=int)
     s = sub.add_parser('hook', help='Claude Code hook entry point (see README)')
     s.add_argument('event', choices=['prompt', 'tool', 'session'])
-    sub.add_parser('review', help='draft promotion proposals now (calls an LLM; the runner does this daily)')
+    s = sub.add_parser('review', help='draft promotion proposals now (calls an LLM; the runner does this daily)')
+    s.add_argument('--cap', type=int, help='at most this many waiting for an answer (default: review_cap)')
     s = sub.add_parser('promote', help='promotions: list, show, and record the user\'s answers')
     s.add_argument('action', choices=['list', 'show', 'approve', 'reject', 'retire'])
     s.add_argument('ref', nargs='?')

@@ -5,10 +5,11 @@ Local only: it reads and writes ~/.hone on this machine and opens no network con
 are consolidated by the scheduled runner like any other source.
 """
 import json
+import os
 import sys
 import time
 
-from . import logs, retrieve, sources, store
+from . import logs, projects, retrieve, sources, store
 from . import __version__
 
 PROTOCOL = '2025-06-18'
@@ -19,6 +20,8 @@ TOOLS = [
      'inputSchema': {'type': 'object', 'properties': {
          'task': {'type': 'string', 'description': 'What you are about to do, in a sentence.'},
          'paths': {'type': 'array', 'items': {'type': 'string'}, 'description': 'Files involved, if known.'},
+         'cwd': {'type': 'string', 'description': 'The folder you are working in, so lessons of this project rank '
+                                                  'first and those of other projects are labelled.'},
          'budget': {'type': 'integer', 'description': 'Token budget for the answer (default 800).'}},
          'required': ['task']}},
     {'name': 'show_lesson',
@@ -38,9 +41,10 @@ TOOLS = [
 
 def call(con, name, args):
     if name == 'lessons_for':
+        here = projects.of(args.get('cwd') or os.getcwd())
         rows = retrieve.lessons_for(con, args.get('task', ''), args.get('paths') or (), None,
-                                    int(args.get('budget') or 800))
-        return retrieve.render(rows) or 'No lessons match.'
+                                    int(args.get('budget') or 800), here=here)
+        return retrieve.render(rows, here) or 'No lessons match.'
     if name == 'show_lesson':
         l = store.get_lesson(con, store.parse_lesson_ref(args['id']))
         if not l:
