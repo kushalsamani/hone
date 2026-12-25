@@ -34,7 +34,9 @@ pass compares near-duplicate lessons side by side and merges them; merging here 
 
 If the fact teaches something reusable that no candidate covers, write new_lesson: one sentence, imperative, specific
 enough to act on and general enough to apply next time. Keep the names of systems, files and commands needed to act on
-it. Leave out one-off detail such as dates, ticket numbers and who said it.
+it. Leave out one-off detail such as dates, ticket numbers and who said it. Take a new lesson's names and details only
+from its own FACT (its text, detail and paths), never from the candidate lessons: a checker holds each new lesson to its
+fact alone.
 Write every fact's lesson even if an earlier fact in this batch taught something similar; the merge pass handles it.
 If the fact holds nothing reusable (a one-off status, chatter), set skip to true.
 
